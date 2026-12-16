@@ -2,6 +2,7 @@
   "name": "holdem-practice",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "德州扑克练习场：新手教程、风格化机器人、对局助手",
   "scripts": {
