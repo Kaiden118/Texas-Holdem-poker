@@ -37,7 +37,8 @@ function brainUsable(brain) {
 }
 function brainOptions(cur) {
   const opts = [['rule', '规则机器人', false]];
-  opts.push(['page-claude', 'Claude（网页内置）' + (S.sample ? '' : '·当前不可用'), !S.sample]);
+  // 网页内置 Claude 只在 claude.ai 上有；别的地方（本地运行、GitHub Pages）不列出来
+  if (window.claude) opts.push(['page-claude', 'Claude（网页内置）' + (S.sample ? '' : '·当前不可用'), !S.sample]);
   for (const b of S.brains || []) opts.push(['srv:' + b.id, `${b.name}${b.model ? '（' + b.model + '）' : ''}${b.ready ? '' : '·未配置'}`, !b.ready]);
   if (cur && !opts.some((o) => o[0] === cur)) opts.push([cur, brainName(cur) + '·不可用', true]);
   return opts;
@@ -674,7 +675,9 @@ function renderOverlay() {
     <div class="seat-head"><span></span><span></span><span>风格</span><span>由谁来打</span></div>
     <div class="seat-rows">${rows}</div>
     <div class="seat-tools"><button class="btn ghost small" id="set-all-random">有人的座位全部改成随机</button><span class="muted">选"随机"的座位开局才抽风格，桌上不显示类型、名字和头像也不透露；助手和其他机器人同样不知道。输光、赢光或点"揭晓"后公开。</span></div>
-    ${noServer ? '<p class="muted">想接 Gemini、GPT / Codex、DeepSeek、本地模型或外部扑克 AI？要在自己电脑上运行项目自带的小服务器（见 README）：发布在网页上的版本只能调用 Claude，浏览器会拦下发往其他网站的请求。</p>' : ''}
+    ${noServer ? `<p class="muted">${window.claude
+      ? '想接 Gemini、GPT / Codex、DeepSeek、本地模型或外部扑克 AI？要在自己电脑上运行项目自带的小服务器（见 README）：在 claude.ai 上打开的版本只能调用 Claude，浏览器会拦下发往其他网站的请求。'
+      : '这个在线版本只有规则机器人。想让大模型（Claude、Gemini、GPT / Codex、DeepSeek、本地模型）或外部扑克 AI 坐上牌桌，要下载项目、在自己电脑上运行自带的小服务器（见 README）。'}</p>` : ''}
     <div class="fields">
       <label class="field">起始筹码<select id="set-chips">${[[1000, '50 个大盲（1,000）'], [2000, '100 个大盲（2,000）'], [4000, '200 个大盲（4,000）']].map(([v, t]) => `<option value="${v}" ${S.settings.chips === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <label class="field">助手<select id="set-assist">${[['auto', '自动显示建议'], ['ask', '点一下再看'], ['off', '关闭']].map(([v, t]) => `<option value="${v}" ${S.settings.assist === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>

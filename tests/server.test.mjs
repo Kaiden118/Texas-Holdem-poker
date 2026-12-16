@@ -107,7 +107,9 @@ test('错误：密钥错误、没设密钥、未知大脑', async () => {
 test('静态文件只公开网页，不公开服务器配置', async () => {
   const t = await setup();
   try {
-    assert.equal((await fetch(t.base + '/')).status, 200);
+    const home = await fetch(t.base + '/');
+    assert.equal(home.status, 200);
+    assert.match(await home.text(), /<meta name="holdem-server" content="1">\n<\/head>/, '首页带上"有本地服务器"的标记');
     assert.equal((await fetch(t.base + '/js/engine/game.js')).status, 200);
     assert.equal((await fetch(t.base + '/server/brains.example.json')).status, 404);
     assert.equal((await fetch(t.base + '/package.json')).status, 404);

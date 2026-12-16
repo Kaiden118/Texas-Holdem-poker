@@ -2,6 +2,8 @@
 
 单机网页德州扑克（无限注）。
 
+**在线试玩：<https://kaiden118.github.io/Texas-Holdem-poker/>**（规则机器人、教程、助手和复盘都能用；想让大模型上桌，见下文“本地运行”）
+
 > **仅供学习和练习。** 全部使用虚拟筹码，不涉及真钱，不提供任何充值、兑换或下注功能。
 
 ![对局：助手给出建议、胜率和理由](docs/images/table.webp)
@@ -29,13 +31,15 @@
 
 <p align="center"><img src="docs/images/phone.webp" width="280" alt="手机上：按钮上方有一行精简建议"></p>
 
-## 两种运行方式
+## 三种运行方式
 
-| | 在 claude.ai 上打开（artifact） | 在自己电脑上运行 `npm start` |
-|---|---|---|
-| 规则机器人、教程、助手 | ✓ | ✓ |
-| Claude 当对手或讲解 | ✓（花的是看页面的人自己的 Claude 用量，第一次使用会请求授权） | ✓（用你配置的 Anthropic API key） |
-| Gemini / GPT / Codex / DeepSeek / 本地模型 / 外部扑克 AI | ✗ 页面不能向其他网站发请求 | ✓ |
+| | 在线版（GitHub Pages） | 在 claude.ai 上打开（artifact） | 在自己电脑上运行 `npm start` |
+|---|---|---|---|
+| 规则机器人、教程、助手、复盘 | ✓ | ✓ | ✓ |
+| Claude 当对手或讲解 | ✗ | ✓（花的是看页面的人自己的 Claude 用量，第一次使用会请求授权） | ✓（用你配置的 Anthropic API key） |
+| Gemini / GPT / Codex / DeepSeek / 本地模型 / 外部扑克 AI | ✗ | ✗ 页面不能向其他网站发请求 | ✓ |
+
+在线版是 GitHub Pages 直接托管这个仓库的 `main` 分支（根目录的 `.nojekyll` 让 GitHub 原样托管、不做 Jekyll 处理），入口是 `index.html`。它是纯静态网页，没有服务器；教程进度和设置只存在你自己浏览器的 localStorage 里。页面只有看到本地服务器加的标记时才会请求 `/api`，所以在线版不会发出多余的请求。
 
 ```mermaid
 flowchart TB

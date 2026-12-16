@@ -28,7 +28,8 @@ let brainsPromise = null;
 export function getServerBrains() {
   if (!brainsPromise) {
     brainsPromise = (async () => {
-      if (window.claude) return null; // 在 claude.ai 上打开：没有本地服务器，不去探测
+      // 只有项目自带的本地服务器会在页面里放这个标记；claude.ai、GitHub Pages 等地方没有服务器，不去探测
+      if (window.claude || !document.querySelector('meta[name="holdem-server"]')) return null;
       try {
         const r = await fetch('api/brains', { headers: { accept: 'application/json' } });
         if (!r.ok) return null;

@@ -97,6 +97,11 @@ export function createServer({ brains = loadBrains(), env = process.env, fetchIm
       if (!file.startsWith(ROOT + sep) || !PUBLIC.includes(top)) return send(res, 404, 'Not found', 'text/plain; charset=utf-8');
       const st = await stat(file).catch(() => null);
       if (!st || !st.isFile()) return send(res, 404, 'Not found', 'text/plain; charset=utf-8');
+      if (rel === 'index.html') {
+        // 告诉网页"有本地服务器"：网页只在看到这个标记时才去请求 /api，放在 GitHub Pages 等静态托管上就不会发出注定 404 的请求
+        const html = (await readFile(file, 'utf8')).replace('</head>', '<meta name="holdem-server" content="1">\n</head>');
+        return send(res, 200, html, TYPES['.html']);
+      }
       return send(res, 200, await readFile(file), TYPES[extname(file)] || 'application/octet-stream');
     } catch (e) {
       const code = e instanceof BrainError ? e.code : 'server';
