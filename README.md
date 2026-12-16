@@ -4,14 +4,24 @@
 
 > **仅供学习和练习。** 全部使用虚拟筹码，不涉及真钱，不提供任何充值、兑换或下注功能。
 
+![对局：助手给出建议、胜率和理由](docs/images/table.webp)
+
 功能：
 
 - **新手教程**：5 课，依次是牌型大小、跟着教练打一手、位置与起手牌、底池赔率、实战练习。
 - **对局**：你和 1 到 5 个对手同桌，盲注 10/20，筹码是虚拟的。
 - **助手**：轮到你时给出建议、胜率估算、底池赔率和理由，也可以请一个大模型讲解当前局面。
+- **复盘**：每手结束后，列出你的每一步和助手当时的建议，标出一致和不同，并累计本局的一致率。对手的每一步也附有理由。
 - **每个座位可以单独设置**：
   - **风格**：稳健型、激进型、跟注站、紧弱型、均衡型，或者**随机**（不公开类型，见下文）。
   - **由谁来打**：规则机器人、网页内置 Claude、本地服务器上配置的任意模型（Gemini、GPT / Codex、Claude API、DeepSeek、本地 Ollama 等），或者外部扑克 AI。
+
+<table><tr>
+<td width="50%"><img src="docs/images/setup.webp" alt="开局设置：每个座位选风格和由谁来打"></td>
+<td width="50%"><img src="docs/images/review.webp" alt="复盘：你的决策和助手建议对比"><br><br><img src="docs/images/lesson.webp" alt="新手教程：位置与起手牌"></td>
+</tr></table>
+
+<p align="center"><img src="docs/images/phone.webp" width="280" alt="手机上：按钮上方有一行精简建议"></p>
 
 ## 两种运行方式
 
@@ -21,25 +31,65 @@
 | Claude 当对手或讲解 | ✓（花的是看页面的人自己的 Claude 用量，第一次使用会请求授权） | ✓（用你配置的 Anthropic API key） |
 | Gemini / GPT / Codex / DeepSeek / 本地模型 / 外部扑克 AI | ✗ 页面不能向其他网站发请求 | ✓ |
 
+```mermaid
+flowchart TB
+  UI["浏览器（js/）<br/>界面 · 规则引擎<br/>助手 · 规则机器人"]
+  UI -- "在 claude.ai 上打开" --> PC["网页内置 Claude"]
+  UI -- "本地运行" --> S["本地服务器（server/）<br/>API key 只在这里"]
+  S --> O["OpenAI 兼容接口<br/>GPT · Gemini<br/>DeepSeek · Ollama"]
+  S --> R["Responses API<br/>Codex"]
+  S --> A["Anthropic API<br/>Claude"]
+  S --> H["外部扑克 AI<br/>HTTP 接口"]
+```
+
+牌局的规则、发牌和判定都在浏览器里完成。模型只负责“想打什么”，结果由规则引擎检查和修正。
+
 ### 本地运行
 
 需要 Node.js 18 或更高版本，没有第三方依赖。
 
-```bash
-cp server/brains.example.json server/brains.json
-```
+1. 复制一份配置：
 
-按需修改 `server/brains.json`，然后用环境变量提供 API key，再启动：
+   ```bash
+   cp server/brains.example.json server/brains.json
+   ```
 
-```bash
-GEMINI_API_KEY=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm start
-```
+   Windows PowerShell 用：
 
-打开 http://127.0.0.1:8080 。启动时终端会列出每个模型是否就绪；缺 key 的模型在开局设置里显示为“未配置”，不能选。
+   ```powershell
+   Copy-Item server/brains.example.json server/brains.json
+   ```
+
+2. 按需修改 `server/brains.json`，用环境变量提供 API key，再启动。
+
+   macOS / Linux：
+
+   ```bash
+   GEMINI_API_KEY=... OPENAI_API_KEY=... ANTHROPIC_API_KEY=... npm start
+   ```
+
+   Windows PowerShell（只对当前窗口有效）：
+
+   ```powershell
+   $env:GEMINI_API_KEY="..."; $env:OPENAI_API_KEY="..."; $env:ANTHROPIC_API_KEY="..."; npm start
+   ```
+
+3. 打开 http://127.0.0.1:8080 。启动时终端会列出每个模型是否就绪；缺 key 的模型在开局设置里显示为“未配置”，不能选。
+
+其他设置：
 
 - `PORT`、`HOST` 用来修改监听地址，默认 `127.0.0.1:8080`，只有本机能访问。**不要把这个服务器直接暴露到公网**：任何能访问它的人都会花你的 API 额度。
 - `BRAINS_FILE` 用来指定另一个配置文件。
-- API key 只在服务器进程里使用。`/api/brains` 只返回名字、类型、模型名和是否就绪，不会把 key 发给浏览器（`tests/server.test.mjs` 里有对应测试）。
+- `ALLOWED_HOSTS`：想在局域网里用别的设备访问（`HOST=0.0.0.0`）时，把访问用的主机名或 IP 写在这里，用逗号分隔。
+
+### 本地服务器的安全措施
+
+这个服务器拿着你的 API key，所以做了这些防护（`tests/server.test.mjs` 里都有对应测试）：
+
+- API key 只在服务器进程里使用。`/api/brains` 只返回名字、类型、模型名和是否就绪。
+- 只接受用本机地址（`localhost`、`127.0.0.1`）访问，挡住 DNS 重绑定攻击。
+- 只接受同源请求，并且 POST 必须是 JSON。这样，你开着服务器时，就算打开了别的网站，它也不能借你的浏览器调用模型、花你的额度。
+- 静态文件只公开网页本身（`index.html`、`css/`、`js/`），不公开 `server/` 和配置文件。
 
 ## brains.json：配置“大脑”
 
@@ -118,6 +168,8 @@ POST {url}
 npm test
 ```
 
+每次推送，GitHub Actions 会在 Node 18、20、22 上各跑一遍（`.github/workflows/test.yml`）。
+
 覆盖范围：
 
 - 牌型评估：和一个独立的朴素实现对比 3 万组随机 7 张牌。
@@ -125,7 +177,7 @@ npm test
 - 3000 手随机牌局的筹码守恒。
 - 胜率估算：和已知数值对比，例如 AA 对随机手牌约 85%。
 - 随机座位不泄露风格。
-- 服务器的 4 种适配器和错误处理：用本地假服务器测，不连任何真实模型服务。
+- 服务器的 4 种适配器、错误处理和安全检查：用本地假服务器测，不连任何真实模型服务。
 
 `tools/sim.mjs` 让机器人互相打几千手，统计各风格的入池率和翻前加注率。`tools/gen-preflop.mjs` 生成起手牌胜率表。
 
@@ -142,6 +194,7 @@ npm test
 
 ```
 index.html, css/, js/          网页（发布为 artifact 的就是这几项）
+docs/images/                   README 里的截图
   js/engine/                   牌、牌型评估、规则引擎
   js/ai/                       翻前表、范围、胜率、机器人策略、助手、模型接入
   js/ui/                       界面、教程、头像

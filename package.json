@@ -6,8 +6,11 @@
   "type": "module",
   "description": "德州扑克练习场：新手教程、风格化机器人、对局助手",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test",
     "start": "node server/server.mjs",
     "example-bot": "node server/example-bot.mjs"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

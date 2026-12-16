@@ -74,6 +74,7 @@ const S = {
   claudeText: '',
   claudeBusy: false,
   progress: store.get('progress', {}),
+  stats: { n: 0, same: 0 }, // 这一局里你的决策和助手建议一致的次数
 };
 
 // ---------- 工具 ----------
@@ -242,9 +243,27 @@ function humanAct(action) {
     S.lesson.msg = st ? st.after : '';
     S.lesson.step++;
   }
-  S.notes.push({ seat: 0, stage: g.stage, label: actionLabel(action, la), reasons: [], src: 'human' });
+  const note = { seat: 0, stage: g.stage, label: actionLabel(action, la), reasons: [], src: 'human' };
+  if (!S.lesson) {
+    // 复盘用：这一步助手会怎么打（没显示过建议也照算，只在这手结束后给你看）
+    const a = S.advice && S.adviceKey === g.handNo + ':' + g.log.length ? S.advice : advise(E.viewFor(g, 0));
+    if (a) {
+      note.adv = { type: a.action.type, label: a.label, equity: a.equity, potOdds: a.potOdds };
+      note.verdict = verdictOf(action, a.action);
+      S.stats.n++;
+      if (note.verdict !== 'diff') S.stats.same++;
+    }
+  }
+  S.notes.push(note);
   E.applyAction(g, 0, action);
   step();
+}
+
+// 你的动作和助手建议比：same 一致；size 都是加注但大小差得多；diff 不同
+function verdictOf(mine, adv) {
+  if (mine.type !== adv.type) return 'diff';
+  if (mine.type === 'raise' && adv.amount && Math.abs(mine.amount - adv.amount) / adv.amount > 0.4) return 'size';
+  return 'same';
 }
 
 function onHandComplete() {
@@ -289,6 +308,7 @@ function newGame(seats = S.settings.seats) {
   }
   if (players.length < 2) return toast('至少要选 1 位对手');
   S.off = {};
+  S.stats = { n: 0, same: 0 };
   S.lesson = null;
   S.practice = false;
   S.over = null;
@@ -467,6 +487,12 @@ function renderActions() {
   const exp = S.lesson ? SCRIPT.steps[S.lesson.step]?.expect?.type : null;
   const mark = (t) => ((rec === t || exp === t) ? ' rec' : '');
   let h = '';
+  // 窄屏时助手面板在下面看不到：在按钮上方放一行精简建议
+  if (rec) {
+    const a = S.advice;
+    const facts = [a.equity != null ? `胜率约 ${pct(a.equity)}` : '', a.potOdds > 0 ? `需要 ${pct(a.potOdds)}` : ''].filter(Boolean).join('，');
+    h += `<div class="mini-adv">助手：<b>${esc(a.label)}</b>${facts ? ` · ${facts}` : ''} <button class="linkish" id="a-why">看理由</button></div>`;
+  }
   if (la.canCall) h += `<button class="btn fold${mark('fold')}" id="a-fold">弃牌（F）</button>`;
   h += la.canCheck
     ? `<button class="btn call${mark('check')}" id="a-check">过牌（C）</button>`
@@ -559,6 +585,8 @@ function renderLog() {
   const lines = logLines(E.viewFor(g, 0), nameOf);
   $('log').innerHTML = `<li class="muted">第 ${g.handNo} 手 · 盲注 ${g.sb}/${g.bb}</li>` + lines.map((l) => `<li class="${l.kind}">${esc(l.text)}</li>`).join('');
   $('log').scrollTop = 1e6;
+  const mine = g.stage === 'complete' && !S.lesson ? S.notes.filter((n) => n.seat === 0 && n.adv) : [];
+  const review = mine.length ? reviewHtml(mine) : '';
   if (g.stage === 'complete' && S.notes.some((n) => n.seat !== 0)) {
     const SRC = { rule: '规则', fallback: '模型没答上，规则代打', script: '教程预设' };
     const anyHidden = S.notes.some((n) => n.seat !== 0 && hidden(g.players[n.seat]));
@@ -567,10 +595,31 @@ function renderLog() {
       .map((n) => {
         const hide = hidden(g.players[n.seat]); // 理由里会带出风格，揭晓前不显示
         return `<div class="n"><b>${esc(nameOf(n.seat))}</b> · ${esc(E.STREET_NAMES[n.stage])} · ${esc(n.label)}${hide ? ' <span class="muted">（类型未揭晓）</span>' : SRC[n.src] || n.by ? ` <span class="muted">（${esc(n.by || SRC[n.src])}）</span>` : ''}
-        ${!hide && n.reasons && n.reasons.length ? `<ul class="reasons">${n.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</div>`;
+        ${!hide && n.reasons && n.reasons.length ? `<ul class="reasons">${n.reasons.map((r) => `<li>${esc(meAsYou(r))}</li>`).join('')}</ul>` : ''}</div>`;
       })
       .join('')}${anyHidden ? '<button class="btn ghost" id="a-reveal">揭晓对手类型（这一局不再隐藏）</button>' : ''}</details>`;
-  } else $('notes').innerHTML = '';
+    if (review) $('notes').insertAdjacentHTML('afterbegin', review);
+  } else $('notes').innerHTML = review;
+}
+
+// 机器人的理由是从它的视角写的，里面你的名字是引擎里的"玩家"：显示给你看时改成"你"
+function meAsYou(r) {
+  const me = S.game.players[0].name + '：';
+  return r.startsWith(me) ? '你：' + r.slice(me.length) : r;
+}
+
+const VERDICT = { same: ['ok', '和助手一致'], size: ['size', '方向一致，加注大小不同'], diff: ['diff', '和助手不同'] };
+function reviewHtml(mine) {
+  const same = mine.filter((n) => n.verdict !== 'diff').length;
+  const { n, same: total } = S.stats;
+  return `<details class="notes review" open><summary>复盘：你的决策（${mine.length} 步里 ${same} 步和助手一致）</summary>${mine
+    .map((x) => {
+      const [cls, txt] = VERDICT[x.verdict];
+      const facts = [x.adv.equity != null ? `胜率约 ${pct(x.adv.equity)}` : '', x.adv.potOdds > 0 ? `跟注需要 ${pct(x.adv.potOdds)}` : ''].filter(Boolean).join('，');
+      return `<div class="n"><b>${esc(E.STREET_NAMES[x.stage])}</b> · 你：${esc(x.label)} <span class="vd ${cls}">${txt}</span>
+        ${x.verdict === 'same' ? '' : `<div class="muted">助手建议：${esc(x.adv.label)}${facts ? `（${facts}）` : ''}</div>`}</div>`;
+    })
+    .join('')}<p class="muted small">本局累计 ${n} 步，${pct(total / n)} 和助手一致。助手是按规则估算的，也会出错：不同不等于你打错了，值得想想为什么。</p></details>`;
 }
 
 // ---------- 渲染：开局设置 ----------
@@ -675,6 +724,7 @@ function bind() {
     else if (id === 'a-skip') S.llmCtrl?.abort();
     else if (id === 'a-again') newGame();
     else if (id === 'a-reveal') { revealStyles(); render(); }
+    else if (id === 'a-why') $('assist').scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     else if (id === 'set-all-random') { for (const x of S.settings.seats) if (x.style) x.style = 'random'; render(); }
     else if (id === 'a-setup') { S.over = null; S.setup = true; render(); }
     else if (id === 'a-next-lesson') { S.lesson = null; S.game = null; S.lessonId = SCRIPT.lessonId + 1; setView('learn'); }
@@ -764,13 +814,14 @@ function start(data = {}) {
     S.lesson = data.lesson || null;
     S.lessonId = data.lessonId || 1;
     S.over = data.over || null;
+    S.stats = data.stats || S.stats;
     S.view = data.view || 'learn';
   } else {
     S.view = store.get('view', Object.keys(S.progress).length ? 'play' : 'learn');
   }
   S.settings.seats = migrateSeats(S.settings.seats);
   while (S.settings.seats.length < 5) S.settings.seats.push({ style: '', brain: 'rule' });
-  window.claude?.hot?.snapshot?.(() => ({ v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over }));
+  window.claude?.hot?.snapshot?.(() => ({ v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats }));
   bind();
   // 开局设置的遮罩从标题栏下方开始，标题栏里的页面切换始终能点
   const hdr = document.querySelector('claude-header');

@@ -122,3 +122,52 @@ test('extractJson 容错', () => {
   assert.deepEqual(extractJson('我选择 {"action":"check"} 吧'), { action: 'check' });
   assert.throws(() => extractJson('跟注'));
 });
+
+// 用 http.request 才能自己设 Host 头
+function raw(base, path, { method = 'GET', headers = {}, body } = {}) {
+  const u = new URL(base);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: u.hostname, port: u.port, path, method, headers }, async (res) => {
+      let text = '';
+      for await (const c of res) text += c;
+      resolve({ status: res.statusCode, text });
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+test('安全：只接受本机地址、同源、JSON 请求（防止别的网站借你的浏览器花你的 API 额度）', async () => {
+  const t = await setup();
+  const calls = () => t.up.seen.length;
+  try {
+    const before = calls();
+    const body = JSON.stringify({ brainId: 'gpt', prompt: 'x' });
+    // DNS 重绑定：Host 是别人的域名
+    let r = await raw(t.base, '/api/brains', { headers: { host: 'evil.example:' + new URL(t.base).port } });
+    assert.equal(r.status, 403);
+    // 跨站"简单请求"：text/plain 不触发预检
+    r = await raw(t.base, '/api/ask', { method: 'POST', headers: { 'content-type': 'text/plain' }, body });
+    assert.equal(r.status, 415);
+    // 跨站 JSON 请求：带别的 Origin
+    r = await raw(t.base, '/api/ask', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://evil.example' }, body });
+    assert.equal(r.status, 403);
+    r = await raw(t.base, '/api/ask', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'null' }, body });
+    assert.equal(r.status, 403);
+    assert.equal(calls(), before, '被拒绝的请求不能打到模型');
+    // 同源、JSON：正常
+    r = await raw(t.base, '/api/ask', { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', origin: t.base }, body });
+    assert.equal(r.status, 200);
+    assert.equal(calls(), before + 1);
+    // localhost 这个名字也可以
+    r = await raw(t.base, '/api/brains', { headers: { host: 'localhost:' + new URL(t.base).port } });
+    assert.equal(r.status, 200);
+  } finally { t.close(); }
+});
+
+test('ALLOWED_HOSTS 可以加主机名', async () => {
+  const { allowedHostsFrom } = await import('../server/server.mjs');
+  const s = allowedHostsFrom({ HOST: '0.0.0.0', ALLOWED_HOSTS: 'poker.lan, 192.168.1.5' });
+  assert.ok(s.has('poker.lan') && s.has('192.168.1.5') && s.has('127.0.0.1'));
+  assert.ok(!s.has('0.0.0.0'));
+});

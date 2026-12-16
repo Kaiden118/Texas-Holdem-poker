@@ -25,7 +25,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 const PUBLIC = ['index.html', 'css', 'js']; // 只公开这些，server/ 和配置文件不对外
 
 function send(res, status, body, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
 
@@ -40,9 +40,35 @@ async function readBody(req, limit = 512 * 1024) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
-export function createServer({ brains = loadBrains(), env = process.env, fetchImpl } = {}) {
+// 允许的主机名：本机，加上 HOST 和 ALLOWED_HOSTS（逗号分隔）里写的。
+// 这台服务器拿着你的 API key：只认本机地址，挡住 DNS 重绑定；只认同源请求，挡住别的网站借你的浏览器调用它。
+export function allowedHostsFrom(env = process.env) {
+  const set = new Set(['localhost', '127.0.0.1', '[::1]']);
+  if (env.HOST && !['0.0.0.0', '::'].includes(env.HOST)) set.add(env.HOST.toLowerCase());
+  for (const h of String(env.ALLOWED_HOSTS || '').split(',')) if (h.trim()) set.add(h.trim().toLowerCase());
+  return set;
+}
+const hostnameOf = (h) => {
+  try { return new URL('http://' + h).hostname.toLowerCase(); } catch { return null; }
+};
+
+function refuse(req, allowed) {
+  if (!allowed.has(hostnameOf(req.headers.host || ''))) return [403, 'bad_host', '只接受本机地址访问（可用 ALLOWED_HOSTS 添加）'];
+  const origin = req.headers.origin;
+  if (origin && origin !== 'null') {
+    let o;
+    try { o = new URL(origin); } catch { return [403, 'bad_origin', '来源不对'] ; }
+    if (o.host.toLowerCase() !== String(req.headers.host).toLowerCase()) return [403, 'bad_origin', '不接受其他网站发来的请求'];
+  } else if (origin === 'null') return [403, 'bad_origin', '不接受其他网站发来的请求'];
+  if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] || '')) return [415, 'bad_type', '请求必须是 JSON'];
+  return null;
+}
+
+export function createServer({ brains = loadBrains(), env = process.env, fetchImpl, allowedHosts = allowedHostsFrom(env) } = {}) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
+    const bad = refuse(req, allowedHosts);
+    if (bad) return send(res, bad[0], { error: { code: bad[1], message: bad[2] } });
     try {
       if (url.pathname === '/api/brains' && req.method === 'GET') {
         return send(res, 200, {
