@@ -1,11 +1,13 @@
 // 主控制器：牌局循环 + 渲染。真人固定坐 0 号位。
 import * as E from '../engine/game.js';
 import { rankOf, suitOf, SUITS, SUIT_SYMBOL, RANK_LABEL } from '../engine/cards.js';
-import { decide, advise, STYLES, actionLabel } from '../ai/strategy.js';
+import { decide, STYLES, actionLabel } from '../ai/strategy.js';
+import { prepare, grade as gradeStep, handVerdict } from '../ai/review.js';
 import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal } from '../ai/llm.js';
 import { logLines } from '../ai/describe.js';
 import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
+import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -74,7 +76,11 @@ const S = {
   claudeText: '',
   claudeBusy: false,
   progress: store.get('progress', {}),
-  stats: { n: 0, same: 0 }, // 这一局里你的决策和助手建议一致的次数
+  stats: { n: 0, score: 0 }, // 这一局里你的决策步数和得分之和（准确率 = score / n）
+  spot: null, // 当前这一步的复盘数据（和助手建议同一次计算）
+  hand: null, // 进行中这手牌的复盘记录
+  history: [], // 打完的牌：{ handNo, start, net, lines, decisions: [{ spot, action, result, view }] }，最多 30 手
+  rv: null, // 复盘界面的状态
 };
 
 // ---------- 工具 ----------
@@ -194,6 +200,7 @@ function prepareHumanTurn() {
   if (S.adviceKey !== key) {
     S.adviceKey = key;
     S.advice = null;
+    S.spot = null;
     S.adviceAsked = false;
     S.claudeText = '';
     S.raiseTo = la.canRaise ? defaultRaise(la) : 0;
@@ -211,7 +218,9 @@ function computeAdvice() {
   const key = S.adviceKey;
   setTimeout(() => {
     if (S.game !== g || S.adviceKey !== key || g.toAct !== 0) return;
-    S.advice = advise(E.viewFor(g, 0));
+    const r = prepare(E.viewFor(g, 0));
+    S.advice = r && r.advice;
+    S.spot = r && r.spot;
     if (S.advice && S.advice.action.type === 'raise') S.raiseTo = S.advice.action.amount;
     render();
   }, 20);
@@ -245,25 +254,24 @@ function humanAct(action) {
   }
   const note = { seat: 0, stage: g.stage, label: actionLabel(action, la), reasons: [], src: 'human' };
   if (!S.lesson) {
-    // 复盘用：这一步助手会怎么打（没显示过建议也照算，只在这手结束后给你看）
-    const a = S.advice && S.adviceKey === g.handNo + ':' + g.log.length ? S.advice : advise(E.viewFor(g, 0));
-    if (a) {
-      note.adv = { type: a.action.type, label: a.label, equity: a.equity, potOdds: a.potOdds };
-      note.verdict = verdictOf(action, a.action);
+    // 复盘用：记下这一步的局面并打分（没显示过建议也照算，只在这手结束后给你看）
+    const view = E.viewFor(g, 0);
+    let spot = S.spot && S.adviceKey === g.handNo + ':' + g.log.length ? S.spot : null;
+    if (!spot) spot = prepare(view)?.spot;
+    if (spot) {
+      const result = gradeStep(spot, action);
       S.stats.n++;
-      if (note.verdict !== 'diff') S.stats.same++;
+      S.stats.score += result.score;
+      if (!S.hand || S.hand.handNo !== g.handNo) {
+        const me = g.players[0];
+        S.hand = { handNo: g.handNo, start: me.chips + me.committed, decisions: [] }; // 第一次行动前只投入了盲注
+      }
+      S.hand.decisions.push({ spot, action, result, view });
     }
   }
   S.notes.push(note);
   E.applyAction(g, 0, action);
   step();
-}
-
-// 你的动作和助手建议比：same 一致；size 都是加注但大小差得多；diff 不同
-function verdictOf(mine, adv) {
-  if (mine.type !== adv.type) return 'diff';
-  if (mine.type === 'raise' && adv.amount && Math.abs(mine.amount - adv.amount) / adv.amount > 0.4) return 'size';
-  return 'same';
 }
 
 function onHandComplete() {
@@ -274,6 +282,13 @@ function onHandComplete() {
     return render();
   }
   if (S.practice) markDone(5);
+  if (S.hand && S.hand.handNo === g.handNo) {
+    S.hand.net = g.players[0].chips - S.hand.start;
+    S.hand.lines = logLines(E.viewFor(g, 0), nameOf).map((l) => ({ k: l.kind, t: l.text }));
+    S.history.push(S.hand);
+    if (S.history.length > 30) S.history.shift();
+    S.hand = null;
+  }
   const alive = g.players.filter((p) => p.chips > 0);
   if (g.players[0].chips <= 0) S.over = 'lose';
   else if (alive.length === 1) S.over = 'win';
@@ -308,7 +323,10 @@ function newGame(seats = S.settings.seats) {
   }
   if (players.length < 2) return toast('至少要选 1 位对手');
   S.off = {};
-  S.stats = { n: 0, same: 0 };
+  S.stats = { n: 0, score: 0 };
+  S.history = [];
+  S.hand = null;
+  S.rv = null;
   S.lesson = null;
   S.practice = false;
   S.over = null;
@@ -463,7 +481,7 @@ function renderActions() {
   if (S.over) {
     const sec = g.players.filter((p) => p.secret);
     el.innerHTML = `<div class="note">${S.over === 'win' ? '你赢下了整张桌子的筹码！' : '你的筹码输光了。'}${sec.length ? `<br><span class="muted">对手类型：${sec.map((p) => `${esc(p.name)} = ${STYLES[p.style].name}`).join('，')}</span>` : ''}</div>
-      <button class="btn primary" id="a-again">${sec.length ? '同样设置再来一局（重新随机）' : '同样的对手再来一局'}</button><button class="btn ghost" id="a-setup">换对手</button>`;
+      ${S.history.length ? '<button class="btn primary" data-rvopen="all">整局复盘</button>' : ''}<button class="btn ${S.history.length ? 'ghost' : 'primary'}" id="a-again">${sec.length ? '同样设置再来一局（重新随机）' : '同样的对手再来一局'}</button><button class="btn ghost" id="a-setup">换对手</button>`;
     return;
   }
   if (g.stage === 'complete') {
@@ -472,8 +490,9 @@ function renderActions() {
       return;
     }
     const delta = g.results?.won?.[0] || 0;
-    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}看看右边的牌局记录，复盘一下机器人的想法。</div>
-      <button class="btn primary" id="a-next">下一手（N）</button>`;
+    const mine = S.history[S.history.length - 1]?.handNo === g.handNo;
+    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}${mine ? '看看你每一步打得怎么样，也看看机器人是怎么想的。' : '看看右边的牌局记录，复盘一下机器人的想法。'}</div>
+      <button class="btn primary" id="a-next">下一手（N）</button>${mine ? '<button class="btn ghost" data-rvopen="hand">复盘这手</button>' : ''}`;
     return;
   }
   const p = g.players[g.toAct];
@@ -490,7 +509,8 @@ function renderActions() {
   // 窄屏时助手面板在下面看不到：在按钮上方放一行精简建议
   if (rec) {
     const a = S.advice;
-    const facts = [a.equity != null ? `胜率约 ${pct(a.equity)}` : '', a.potOdds > 0 ? `需要 ${pct(a.potOdds)}` : ''].filter(Boolean).join('，');
+    const need = a.need ?? a.potOdds;
+    const facts = [a.equity != null ? `胜率约 ${pct(a.equity)}` : '', need > 0 ? `需要 ${pct(need)}` : ''].filter(Boolean).join('，');
     h += `<div class="mini-adv">助手：<b>${esc(a.label)}</b>${facts ? ` · ${facts}` : ''} <button class="linkish" id="a-why">看理由</button></div>`;
   }
   if (la.canCall) h += `<button class="btn fold${mark('fold')}" id="a-fold">弃牌（F）</button>`;
@@ -536,6 +556,11 @@ function setRaise(v) {
 }
 
 // ---------- 渲染：助手 / 教练 ----------
+const NEED_WHY = {
+  position: '翻前按位置估计了翻后能兑现多少胜率',
+  implied: '听牌补中后还能多赢一些（隐含赔率）',
+  short: '你的筹码不够跟满，只能赢到你够得着的那部分底池',
+};
 const pct = (x) => Math.round(x * 100) + '%';
 function renderAssist() {
   const el = $('assist');
@@ -562,10 +587,12 @@ function renderAssist() {
   else {
     const a = S.advice;
     const eqBar = a.equity != null ? `<div class="bar"><span>你的胜率</span><i><b style="width:${pct(a.equity)}"></b></i><span>${pct(a.equity)}</span></div>` : '';
-    const needBar = a.potOdds > 0 && a.equity != null ? `<div class="bar need"><span>需要胜率</span><i><b style="width:${pct(a.potOdds)}"></b></i><span>${pct(a.potOdds)}</span></div>` : '';
+    const need = a.need ?? a.potOdds; // 按位置和隐含赔率折算后的需要胜率，和理由里的"实际需要"一致
+    const needBar = need > 0 && a.equity != null ? `<div class="bar need"><span>需要胜率</span><i><b style="width:${pct(Math.min(1, need))}"></b></i><span>${pct(need)}</span></div>` : '';
     body = `<div class="muted">${esc(a.position)} · ${esc(a.holeText)} · ${esc(a.hand)}</div>
       <div class="rec-label">${esc(a.label)}</div>
       <div class="bars">${eqBar}${needBar}</div>
+      ${needBar && NEED_WHY[a.needWhy] && Math.abs(need - a.potOdds) >= 0.01 ? `<p class="muted small" style="margin:4px 0 0">底池赔率是 ${pct(a.potOdds)}；${NEED_WHY[a.needWhy]}，所以实际需要约 ${pct(need)}。</p>` : ''}
       <ul class="reasons">${a.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
       ${explainChoices().length ? `<div class="explain"><select id="as-brain" aria-label="请哪个模型讲解">${explainChoices().map(([v, t]) => `<option value="${esc(v)}" ${v === S.settings.explainBrain ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
         <button class="btn ghost" id="as-claude" ${S.claudeBusy ? 'disabled' : ''}>${S.claudeBusy ? '正在讲解…' : '请它讲讲这一步'}</button></div>` : ''}
@@ -585,8 +612,7 @@ function renderLog() {
   const lines = logLines(E.viewFor(g, 0), nameOf);
   $('log').innerHTML = `<li class="muted">第 ${g.handNo} 手 · 盲注 ${g.sb}/${g.bb}</li>` + lines.map((l) => `<li class="${l.kind}">${esc(l.text)}</li>`).join('');
   $('log').scrollTop = 1e6;
-  const mine = g.stage === 'complete' && !S.lesson ? S.notes.filter((n) => n.seat === 0 && n.adv) : [];
-  const review = mine.length ? reviewHtml(mine) : '';
+  const review = g.stage === 'complete' && !S.lesson ? reviewHtml() : '';
   if (g.stage === 'complete' && S.notes.some((n) => n.seat !== 0)) {
     const SRC = { rule: '规则', fallback: '模型没答上，规则代打', script: '教程预设' };
     const anyHidden = S.notes.some((n) => n.seat !== 0 && hidden(g.players[n.seat]));
@@ -608,18 +634,19 @@ function meAsYou(r) {
   return r.startsWith(me) ? '你：' + r.slice(me.length) : r;
 }
 
-const VERDICT = { same: ['ok', '和助手一致'], size: ['size', '方向一致，加注大小不同'], diff: ['diff', '和助手不同'] };
-function reviewHtml(mine) {
-  const same = mine.filter((n) => n.verdict !== 'diff').length;
-  const { n, same: total } = S.stats;
-  return `<details class="notes review" open><summary>复盘：你的决策（${mine.length} 步里 ${same} 步和助手一致）</summary>${mine
-    .map((x) => {
-      const [cls, txt] = VERDICT[x.verdict];
-      const facts = [x.adv.equity != null ? `胜率约 ${pct(x.adv.equity)}` : '', x.adv.potOdds > 0 ? `跟注需要 ${pct(x.adv.potOdds)}` : ''].filter(Boolean).join('，');
-      return `<div class="n"><b>${esc(E.STREET_NAMES[x.stage])}</b> · 你：${esc(x.label)} <span class="vd ${cls}">${txt}</span>
-        ${x.verdict === 'same' ? '' : `<div class="muted">助手建议：${esc(x.adv.label)}${facts ? `（${facts}）` : ''}</div>`}</div>`;
-    })
-    .join('')}<p class="muted small">本局累计 ${n} 步，${pct(total / n)} 和助手一致。助手是按规则估算的，也会出错：不同不等于你打错了，值得想想为什么。</p></details>`;
+// 这手牌结束后，记录区顶部的简短复盘
+function reviewHtml() {
+  const g = S.game;
+  const h = S.history[S.history.length - 1];
+  if (!h || h.handNo !== g.handNo) return '';
+  const { n, score } = S.stats;
+  const verdict = handVerdict(h);
+  return `<details class="notes review" open><summary>复盘：你这手的 ${h.decisions.length} 步</summary>${h.decisions
+    .map((d) => `<div class="n"><b>${esc(E.STREET_NAMES[d.spot.stage])}</b> · 你：${esc(d.result.label)} ${badge(d.result)}
+        <div class="muted">${esc(d.result.title)}${d.result.better ? `；更好：${esc(d.result.betterLabel)}` : ''}</div></div>`)
+    .join('')}${verdict ? `<p class="small">${esc(verdict)}</p>` : ''}
+    <div class="rv-entry"><button class="btn primary small" data-rvopen="hand">逐步复盘这手</button><button class="btn ghost small" data-rvopen="all">整局复盘（${S.history.length} 手）</button></div>
+    <p class="muted small">本局准确率 ${Math.round(score / n)}（${n} 步）。评分用的是助手的估算，也会出错：和它不同时，值得想想为什么。</p></details>`;
 }
 
 // ---------- 渲染：开局设置 ----------
@@ -689,6 +716,7 @@ function render() {
 
 function setView(v) {
   S.view = v;
+  if (v !== 'play' && S.rv) { S.rv = null; renderReviewOv(); }
   $('view-learn').hidden = v !== 'learn';
   $('view-play').hidden = v !== 'play';
   $('tab-learn').setAttribute('aria-current', v === 'learn' ? 'page' : 'false');
@@ -715,7 +743,8 @@ function bind() {
     const t = e.target.closest('button');
     if (!t) return;
     const id = t.id;
-    if (id === 'a-fold') humanAct({ type: 'fold' });
+    if (t.dataset.rvopen) openReview(t.dataset.rvopen);
+    else if (id === 'a-fold') humanAct({ type: 'fold' });
     else if (id === 'a-check') humanAct({ type: 'check' });
     else if (id === 'a-call') humanAct({ type: 'call' });
     else if (id === 'a-raise') humanAct({ type: 'raise', amount: S.raiseTo });
@@ -757,7 +786,15 @@ function bind() {
       render();
     }
   });
+  $('review').addEventListener('click', onReviewClick);
   document.addEventListener('keydown', (e) => {
+    if (S.rv) {
+      if (e.key === 'Escape') closeReview();
+      else if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) return;
+      else if (e.key === 'ArrowLeft' && S.rv.mode === 'step') moveStep(-1);
+      else if (e.key === 'ArrowRight' && S.rv.mode === 'step') moveStep(1);
+      return;
+    }
     if (S.view !== 'play' || e.metaKey || e.ctrlKey || e.altKey) return;
     if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) return;
     const k = e.key.toLowerCase();
@@ -791,9 +828,10 @@ async function askClaude() {
   const key = S.adviceKey;
   render();
   try {
-    await brainExplain(brain, E.viewFor(g, 0), S.advice, {
+    const text = await brainExplain(brain, E.viewFor(g, 0), S.advice, {
       onText: ({ text }) => { if (S.adviceKey === key) { S.claudeText = text; renderAssist(); } },
     });
+    if (text && S.adviceKey === key) S.claudeText = text;
   } catch (e) {
     const code = e && e.code;
     if (e && e.text && S.adviceKey === key) S.claudeText = e.text + '\n（回答中断）';
@@ -802,6 +840,103 @@ async function askClaude() {
   }
   S.claudeBusy = false;
   render();
+}
+
+// ---------- 复盘界面 ----------
+function explainBrain() {
+  const choices = explainChoices();
+  const pick = choices.find((c) => c[0] === S.settings.explainBrain) || choices[0];
+  return pick || null;
+}
+
+function renderReviewOv() {
+  const el = $('review');
+  document.documentElement.classList.toggle('rv-open', !!S.rv);
+  if (!S.rv) { el.hidden = true; return; }
+  el.hidden = false;
+  const b = explainBrain();
+  $('review-panel').innerHTML = renderReview(S.history, S.rv, {
+    cardHtml, esc,
+    canExplain: (hi, di) => !!(b && S.history[hi]?.decisions[di]?.view),
+    explainName: b ? b[1] : '',
+  });
+}
+
+const stepState = (hi, di) => ({ mode: 'step', hi, di, reveal: false, tries: [], trying: false, explain: null });
+
+function openReview(which) {
+  if (!S.history.length) return toast('还没有可以复盘的决策，打几手再来');
+  S.rvReturn = document.activeElement;
+  S.rv = which === 'hand' ? stepState(S.history.length - 1, 0) : { mode: 'summary' };
+  renderReviewOv();
+  $('review-panel').scrollTop = 0;
+  $('review-panel').focus();
+}
+
+function closeReview() {
+  S.rv = null;
+  renderReviewOv();
+  if (S.rvReturn && document.contains(S.rvReturn)) S.rvReturn.focus();
+}
+
+function moveStep(dir) {
+  const steps = flatSteps(S.history);
+  const i = steps.findIndex(([a, b]) => a === S.rv.hi && b === S.rv.di) + dir;
+  if (i < 0 || i >= steps.length) return;
+  S.rv = stepState(...steps[i]);
+  renderReviewOv();
+  $('review-panel').scrollTop = 0;
+}
+
+function onReviewClick(e) {
+  if (e.target === $('review')) return closeReview(); // 点遮罩空白处关闭
+  const t = e.target.closest('[data-rv]');
+  if (!t || t.disabled) return;
+  const [cmd, a, b] = t.dataset.rv.split(':');
+  const R = S.rv;
+  if (cmd === 'close') return closeReview();
+  if (cmd === 'summary') S.rv = { mode: 'summary' };
+  else if (cmd === 'go') S.rv = stepState(+a, +b);
+  else if (cmd === 'prev') return moveStep(-1);
+  else if (cmd === 'next') return moveStep(1);
+  else if (cmd === 'retry') R.trying = true;
+  else if (cmd === 'reveal') R.reveal = true;
+  else if (cmd === 'try') {
+    const d = S.history[R.hi].decisions[R.di];
+    const res = tryAgain(d.spot, +a);
+    if (res) R.tries.push(res);
+    // 选对了，或者错了两次，就把解析给出来
+    if (res && (res.result.score >= 90 || R.tries.length >= 2)) R.reveal = true;
+  } else if (cmd === 'explain') return explainStep();
+  renderReviewOv();
+  if (cmd === 'go' || cmd === 'summary') $('review-panel').scrollTop = 0;
+}
+
+async function explainStep() {
+  const R = S.rv;
+  const d = R && S.history[R.hi]?.decisions[R.di];
+  const b = explainBrain();
+  if (!d || !d.view || !b || R.explain?.busy) return;
+  const brain = b[0];
+  R.explain = { busy: true, text: '' };
+  renderReviewOv();
+  const advice = {
+    label: d.spot.adv.label,
+    reasons: [...d.spot.adv.reasons, `学生当时实际的选择：${d.result.label}。复盘评价：${d.result.name}（${d.result.title}）。请顺带点评学生的这个选择。`],
+  };
+  try {
+    const text = await brainExplain(brain, d.view, advice, {
+      onText: ({ text }) => { if (S.rv === R) { R.explain.text = text; renderReviewOv(); } },
+    });
+    if (text) R.explain.text = text; // 没有流式回调时，用最终结果
+  } catch (e) {
+    const code = e && e.code;
+    if (e && e.text) R.explain.text = e.text + '\n（回答中断）';
+    toast(`${brainName(brain)}：${ERROR_TEXT[code] || '暂时没回应，可以稍后再试'}`);
+    if (isFatal(code)) S.off[brain] = code;
+  }
+  R.explain.busy = false;
+  if (S.rv === R) renderReviewOv();
 }
 
 // ---------- 启动 ----------
@@ -814,14 +949,21 @@ function start(data = {}) {
     S.lesson = data.lesson || null;
     S.lessonId = data.lessonId || 1;
     S.over = data.over || null;
-    S.stats = data.stats || S.stats;
+    if (data.stats && 'score' in data.stats) S.stats = data.stats;
+    S.history = data.history || [];
+    S.hand = data.hand || null;
     S.view = data.view || 'learn';
   } else {
     S.view = store.get('view', Object.keys(S.progress).length ? 'play' : 'learn');
   }
   S.settings.seats = migrateSeats(S.settings.seats);
   while (S.settings.seats.length < 5) S.settings.seats.push({ style: '', brain: 'rule' });
-  window.claude?.hot?.snapshot?.(() => ({ v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats }));
+  // 复盘记录里的完整视图只留在内存里（给模型讲解用），快照里去掉，省空间
+  const lite = (h) => h && { ...h, decisions: h.decisions.map(({ view, ...d }) => d) };
+  window.claude?.hot?.snapshot?.(() => ({
+    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats,
+    history: S.history.map(lite), hand: lite(S.hand),
+  }));
   bind();
   // 开局设置的遮罩从标题栏下方开始，标题栏里的页面切换始终能点
   const hdr = document.querySelector('claude-header');

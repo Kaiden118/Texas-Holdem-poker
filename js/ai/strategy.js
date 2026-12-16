@@ -153,18 +153,46 @@ export function actionLabel(action, la) {
   return (la.isBet ? `下注 ${action.amount}` : `加注到 ${action.amount}`) + allIn;
 }
 
+// 起手牌在 169 种里的强弱：前一半说"约前 X%"，后一半说"最弱的约 X%"，免得"前 99%"被误读成好牌
+export function rankText(top) {
+  return top <= 0.5 ? `排在约前 ${Math.max(1, Math.round(top * 100))}%` : `属于最弱的约 ${Math.max(1, Math.round((1 - top) * 100))}%`;
+}
+
 const isPair = (k) => k.length === 2;
 const isSuitedConnector = (h) => {
   const a = rankOf(h[0]), b = rankOf(h[1]);
   return suitOf(h[0]) === suitOf(h[1]) && Math.abs(a - b) <= 2;
 };
 
+// 跟注需要的胜率。翻前：翻后不一定能把胜率全兑现，按位置折算（realize）；
+// 翻后：两头听牌/同花听牌还没到河牌时，补中后还能多赢一些（隐含赔率），放宽 4%。
+export function requiredEquity(ctx, style = STYLES.pro) {
+  const { la } = ctx;
+  if (ctx.stage === 'preflop') {
+    // 跟注后不会再有下注（你跟注就全下，或者对手都已全下）：胜率能全部兑现，不打折
+    const noMoreBetting = la.callIsAllIn || (ctx.models.length > 0 && ctx.models.every((m) => ctx.view.players[m.seat].allIn));
+    if (noMoreBetting) return { need: ctx.potOdds, realize: 1, implied: 0, bigHand: false, hasDraw: false, allIn: true };
+    let real = ctx.inPosition ? 0.9 : 0.75;
+    const deep = ctx.effStack >= 15 * Math.max(la.toCall, ctx.bb);
+    const bigHand = deep && (isPair(ctx.key) || isSuitedConnector(ctx.hole));
+    if (bigHand) real += 0.15;
+    real += style.sticky * 2;
+    const realize = Math.min(1.1, real);
+    return { need: ctx.potOdds / realize, realize, implied: 0, bigHand, hasDraw: false };
+  }
+  const d = ctx.draws || {};
+  const hasDraw = !!((d.flush || d.straight) && ctx.stage !== 'river');
+  const allInCall = la.callIsAllIn;
+  const implied = hasDraw && !allInCall ? 0.04 : 0;
+  return { need: Math.max(0, ctx.potOdds - implied - (allInCall ? 0 : style.sticky)), realize: 1, implied, bigHand: false, hasDraw };
+}
+
 // ---------- 翻牌前 ----------
 function preflop(ctx, style, roll, advice) {
   const { la, key, top, myPos, headsUp, pre, bb } = ctx;
   const R = [];
   const posName = POS_NAMES[myPos] || myPos;
-  R.push(`你的手牌 ${key}，在 169 种起手牌里排在约前 ${pct(top)}；你在${posName}${headsUp ? '（单挑）' : ''}。`);
+  R.push(`你的手牌 ${key}，在 169 种起手牌里${rankText(top)}；你在${posName}${headsUp ? '（单挑）' : ''}。`);
   if (pre.level === 0) {
     const chart = openChart(myPos, headsUp, style.shift);
     const inChart = CHART_W[chart][KEY_INDEX[key]] > 0;
@@ -172,29 +200,29 @@ function preflop(ctx, style, roll, advice) {
     if (myPos === 'BB' && la.canCheck) {
       if (top <= (limpers ? 0.08 : 0.15) && la.canRaise) {
         R.push(`没人加注，你的牌够强，可以在大盲位加注把底池做大。`);
-        return { action: sizeTo(ctx, bb * (3 + limpers)), R };
+        return { action: sizeTo(ctx, bb * (3 + limpers)), R, kind: 'bbRaise' };
       }
       R.push('没人加注，大盲可以免费看翻牌：过牌。');
-      return { action: { type: 'check' }, R };
+      return { action: { type: 'check' }, R, kind: 'check' };
     }
     if (style.limper && !advice && inChart && top > 0.08 && la.canCall && roll() < 0.85) {
-      return { action: { type: 'call' }, R }; // 跟注站：能平跟就不加注
+      return { action: { type: 'call' }, R, kind: 'limp' }; // 跟注站：能平跟就不加注
     }
     if (inChart && la.canRaise) {
       if (ctx.stackBB <= 12) {
         R.push(`你只剩约 ${Math.round(ctx.stackBB)} 个大盲，筹码短时"全下或弃牌"最简单有效。`);
-        return { action: { type: 'raise', amount: la.maxTo }, R };
+        return { action: { type: 'raise', amount: la.maxTo }, R, kind: 'shove' };
       }
       const size = (myPos === 'SB' ? 3 : 2.5) * bb + limpers * bb;
       R.push(`这手牌在${posName}的开池范围内（该范围约占全部牌的 ${pct(rangePercent(CHART_W[chart]))}），前面没人加注，主动加注开池。`);
       if (limpers) R.push(`前面有 ${limpers} 人平跟，每多一个人多加 1 个大盲。`);
-      return { action: sizeTo(ctx, size), R };
+      return { action: sizeTo(ctx, size), R, kind: 'open' };
     }
     if (style.limper && top <= 0.6 && la.canCall && !advice && roll() < 0.8) {
-      return { action: { type: 'call' }, R };
+      return { action: { type: 'call' }, R, kind: 'limp' };
     }
     R.push(`这手牌不在${posName}的开池范围里。位置越靠前、后面没说话的人越多，越要只玩强牌。`);
-    return { action: la.canCheck ? { type: 'check' } : { type: 'fold' }, R };
+    return { action: la.canCheck ? { type: 'check' } : { type: 'fold' }, R, kind: 'foldPre' };
   }
 
   // 面对加注
@@ -204,12 +232,10 @@ function preflop(ctx, style, roll, advice) {
   const callers = ctx.models.filter((m) => m.voluntary && m.seat !== pre.lastRaiser);
   if (callers.length) R.push(`另外还有 ${callers.length} 人已经跟进。`);
   R.push(`你对这些人可能的牌，胜率约 ${pct(eq)}。`);
-  let real = ctx.inPosition ? 0.9 : 0.75;
-  const deep = ctx.effStack >= 15 * Math.max(la.toCall, bb);
-  if (deep && (isPair(key) || isSuitedConnector(ctx.hole))) real += 0.15;
-  real += style.sticky * 2;
-  const need = ctx.potOdds / Math.min(1.1, real);
-  R.push(`跟注要 ${la.callAmount}，底池 ${ctx.pot}：按底池赔率要 ${pct(ctx.potOdds)} 胜率，考虑到${ctx.inPosition ? '你翻后有位置优势' : '你翻后没有位置（先行动）'}${deep && (isPair(key) || isSuitedConnector(ctx.hole)) ? '、这手牌一旦成牌可能赢大底池' : ''}，实际需要约 ${pct(need)}。`);
+  const rq = requiredEquity(ctx, style);
+  const need = rq.need;
+  if (rq.allIn) R.push(`跟注要 ${la.callAmount}，底池 ${ctx.pot}：跟注后不会再有下注，胜率能全部兑现，按底池赔率需要 ${pct(need)} 胜率。`);
+  else R.push(`跟注要 ${la.callAmount}，底池 ${ctx.pot}：按底池赔率要 ${pct(ctx.potOdds)} 胜率，考虑到${ctx.inPosition ? '你翻后有位置优势' : '你翻后没有位置（先行动）'}${rq.bigHand ? '、这手牌一旦成牌可能赢大底池' : ''}，实际需要约 ${pct(need)}。`);
 
   if (pre.level === 1) {
     const t3 = 0.56 + (1 - style.aggr) * 0.12;
@@ -220,24 +246,25 @@ function preflop(ctx, style, roll, advice) {
       const mult = ctx.inPosition ? 3 : 4;
       const to = openTo * mult + callers.length * openTo;
       R.push(eq >= t3 ? `胜率明显占优，再加注（3-bet）为价值。` : `用同花小 A 偶尔再加注，有阻断 AA/AK 的作用。`);
-      if (to >= ctx.effStack * 0.4) return { action: { type: 'raise', amount: la.maxTo }, R };
-      return { action: sizeTo(ctx, to), R };
+      const kind = eq >= t3 ? '3bet' : '3betBluff';
+      if (to >= ctx.effStack * 0.4) return { action: { type: 'raise', amount: la.maxTo }, R, kind };
+      return { action: sizeTo(ctx, to), R, kind };
     }
   } else {
     const t4 = 0.6 + (1 - style.aggr) * 0.08;
     if (la.canRaise && eq >= t4) {
       const to = ctx.view.currentBet * 2.3;
       R.push('对方再加注的范围很窄，但你的牌仍然领先，继续加注。');
-      if (to >= ctx.effStack * 0.35) return { action: { type: 'raise', amount: la.maxTo }, R };
-      return { action: sizeTo(ctx, to), R };
+      if (to >= ctx.effStack * 0.35) return { action: { type: 'raise', amount: la.maxTo }, R, kind: '4bet' };
+      return { action: sizeTo(ctx, to), R, kind: '4bet' };
     }
   }
   if (eq >= need) {
     R.push('胜率够，跟注。');
-    return { action: { type: 'call' }, R };
+    return { action: { type: 'call' }, R, kind: 'call' };
   }
   R.push('胜率不够，弃牌是正确的止损。');
-  return { action: { type: 'fold' }, R };
+  return { action: { type: 'fold' }, R, kind: 'fold' };
 }
 
 // ---------- 翻牌后 ----------
@@ -260,41 +287,39 @@ function postflop(ctx, style, roll, advice) {
     if (la.canRaise && strength >= vb) {
       const frac = strength > 1.6 ? 0.75 : 0.6;
       R.push(`你领先的可能性大，下注约 ${Math.round(frac * 100)}% 底池拿价值，也让听牌付出代价。`);
-      return { action: sizeTo(ctx, pot * (frac + (style.aggr - 0.65) * 0.2)), R };
+      return { action: sizeTo(ctx, pot * (frac + (style.aggr - 0.65) * 0.2)), R, kind: 'value' };
     }
     if (la.canRaise && hasDraw && n <= 2 && (advice ? true : roll() < style.aggr * 0.6)) {
       R.push('听牌可以"半诈唬"下注：对手弃牌你直接赢，被跟注还有机会补中。');
-      return { action: sizeTo(ctx, pot * 0.55), R };
+      return { action: sizeTo(ctx, pot * 0.55), R, kind: 'semibluff' };
     }
     if (la.canRaise && lastAggrMe && stage === 'flop' && n === 1 && (advice ? ctx.level >= 1 || eq > 0.4 : roll() < 0.35 + style.aggr * 0.3)) {
       R.push('你是翻前加注者，单挑时在翻牌小注"持续下注"能经常让对手弃牌。');
-      return { action: sizeTo(ctx, pot * 0.4), R };
+      return { action: sizeTo(ctx, pot * 0.4), R, kind: 'cbet' };
     }
     if (la.canRaise && !advice && n === 1 && stage !== 'flop' && roll() < style.bluff) {
-      return { action: sizeTo(ctx, pot * 0.6), R };
+      return { action: sizeTo(ctx, pot * 0.6), R, kind: 'bluff' };
     }
     R.push('牌力一般，过牌控制底池，免费看下一张或摊牌。');
-    return { action: { type: 'check' }, R };
+    return { action: { type: 'check' }, R, kind: 'check' };
   }
 
-  const allInCall = la.callIsAllIn;
-  const implied = hasDraw && !allInCall ? 0.04 : 0;
-  const need = Math.max(0, ctx.potOdds - implied - (allInCall ? 0 : style.sticky));
+  const { implied, need } = requiredEquity(ctx, style);
   R.push(`跟注要 ${la.callAmount}，跟注后底池 ${pot + la.callAmount}：按底池赔率要 ${pct(ctx.potOdds)} 胜率${implied ? '（听牌有隐含赔率，可以略放宽）' : ''}。`);
   const vr = 1.5 + (1 - style.aggr) * 0.2;
   if (la.canRaise && strength >= vr && (advice || roll() < 0.5 + style.aggr * 0.5)) {
     R.push('你的牌很强，加注拿更多价值。');
-    return { action: sizeTo(ctx, ctx.view.currentBet + (pot + la.toCall) * 0.8), R };
+    return { action: sizeTo(ctx, ctx.view.currentBet + (pot + la.toCall) * 0.8), R, kind: 'raiseValue' };
   }
   if (eq >= need) {
     R.push(`胜率 ${pct(eq)} ≥ 需要的 ${pct(need)}，跟注长期是赚的。`);
-    return { action: { type: 'call' }, R };
+    return { action: { type: 'call' }, R, kind: 'call' };
   }
   if (la.canRaise && hasDraw && !advice && roll() < style.aggr * style.bluff * 2) {
-    return { action: sizeTo(ctx, ctx.view.currentBet + (pot + la.toCall) * 0.75), R };
+    return { action: sizeTo(ctx, ctx.view.currentBet + (pot + la.toCall) * 0.75), R, kind: 'bluffRaise' };
   }
   R.push(`胜率 ${pct(eq)} 低于需要的 ${pct(need)}，弃牌。`);
-  return { action: { type: 'fold' }, R };
+  return { action: { type: 'fold' }, R, kind: 'fold' };
 }
 
 // 机器人决策：返回 { action, reasons }
@@ -307,13 +332,18 @@ export function decide(view, styleKey = 'pro', { rng = Math.random, trials = 700
 }
 
 // 助手建议：确定性的均衡型打法 + 完整理由
-export function advise(view, { trials = 1600 } = {}) {
-  const ctx = analyze(view, { trials });
-  if (!ctx) return null;
+export function advise(view, { trials = 1600, rng = Math.random } = {}) {
+  const ctx = analyze(view, { trials, rng });
+  return ctx ? adviseCtx(ctx) : null;
+}
+
+// 已经有 analyze 的结果时直接给建议（复盘用，避免重算胜率）
+export function adviseCtx(ctx) {
   const style = STYLES.pro;
   const r = ctx.stage === 'preflop' ? preflop(ctx, style, () => 1, true) : postflop(ctx, style, () => 1, true);
   return {
     action: r.action,
+    kind: r.kind,
     label: actionLabel(r.action, ctx.la),
     reasons: r.R,
     equity: ctx.equity,
