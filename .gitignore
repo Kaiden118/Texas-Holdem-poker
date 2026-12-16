@@ -1,0 +1,5 @@
+node_modules/
+.env
+.env.*
+# 本地模型配置（可能含内部地址）；示例见 server/brains.example.json
+server/brains.json

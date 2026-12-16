@@ -1,0 +1,794 @@
+// 主控制器：牌局循环 + 渲染。真人固定坐 0 号位。
+import * as E from '../engine/game.js';
+import { rankOf, suitOf, SUITS, SUIT_SYMBOL, RANK_LABEL } from '../engine/cards.js';
+import { decide, advise, STYLES, actionLabel } from '../ai/strategy.js';
+import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal } from '../ai/llm.js';
+import { logLines } from '../ai/describe.js';
+import { avatar } from './avatars.js';
+import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const fmt = (n) => Number(n).toLocaleString('zh-CN');
+
+export const PERSONAS = { tag: { name: '老周' }, lag: { name: '阿凯' }, station: { name: '小美' }, rock: { name: '石头' }, pro: { name: '阿杰' } };
+const STYLE_OPTIONS = [['', '空座'], ['random', '随机'], ['tag', '稳健型'], ['lag', '激进型'], ['station', '跟注站'], ['rock', '紧弱型'], ['pro', '均衡型']];
+const RANDOM_DESC = '开局时从 5 种里随机抽，不公开';
+const STYLE_KEYS = ['tag', 'lag', 'station', 'rock', 'pro'];
+// 随机座位用的名字：和风格无关，避免从名字猜出类型
+const MYSTERY_NAMES = ['阿明', '小林', '老陈', '大刘', '小雨', '阿宁', '老赵', '小唐', '阿彬', '小乔'];
+const BOT_COLORS = ['#6b7a8f', '#3b6ea5', '#a05a7a', '#4a7a5a', '#8c6b4f', '#5f6f76'];
+
+// 某个"大脑"的显示名
+function brainName(brain) {
+  if (!brain || brain === 'rule') return '规则机器人';
+  if (brain === 'page-claude') return 'Claude';
+  const b = (S.brains || []).find((x) => 'srv:' + x.id === brain);
+  return b ? b.name : brain.slice(4);
+}
+// 现在能不能用：网页内置 Claude 要有 sample；服务器上的要已配置好
+function brainUsable(brain) {
+  if (!brain || brain === 'rule' || S.off[brain]) return false;
+  if (brain === 'page-claude') return !!S.sample;
+  const b = (S.brains || []).find((x) => 'srv:' + x.id === brain);
+  return !!(b && b.ready);
+}
+function brainOptions(cur) {
+  const opts = [['rule', '规则机器人', false]];
+  opts.push(['page-claude', 'Claude（网页内置）' + (S.sample ? '' : '·当前不可用'), !S.sample]);
+  for (const b of S.brains || []) opts.push(['srv:' + b.id, `${b.name}${b.model ? '（' + b.model + '）' : ''}${b.ready ? '' : '·未配置'}`, !b.ready]);
+  if (cur && !opts.some((o) => o[0] === cur)) opts.push([cur, brainName(cur) + '·不可用', true]);
+  return opts;
+}
+function migrateSeats(seats) {
+  return (seats || []).map((x) => (typeof x === 'string' ? (x === 'llm' ? { style: 'pro', brain: 'page-claude' } : { style: x, brain: 'rule' }) : { style: x.style || '', brain: x.brain || 'rule' }));
+}
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('holdem.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('holdem.' + k, JSON.stringify(v)); } catch { /* 无痕模式等 */ } },
+};
+
+const S = {
+  view: 'learn',
+  lessonId: 1,
+  settings: {
+    seats: [{ style: 'tag', brain: 'rule' }, { style: 'lag', brain: 'rule' }, { style: 'station', brain: 'rule' }, { style: 'pro', brain: 'rule' }, { style: '', brain: 'rule' }],
+    chips: 2000, assist: 'auto', tier: 'quick', saveFolded: true, explainBrain: 'page-claude',
+  },
+  game: null,
+  lesson: null, // 教程牌局：{ id, step, bot: {preflop:0,...}, msg, shake }
+  notes: [],
+  says: {},
+  over: null,
+  setup: false,
+  advice: null,
+  adviceKey: '',
+  adviceAsked: false,
+  raiseTo: 0,
+  thinking: -1,
+  llmCtrl: null,
+  off: {}, // 这一局里出过致命错误、停用的大脑
+  sample: null,
+  brains: null, // 本地服务器上配置的模型；没有服务器时是 null
+  claudeText: '',
+  claudeBusy: false,
+  progress: store.get('progress', {}),
+};
+
+// ---------- 工具 ----------
+const SUIT_CN = { s: '黑桃', h: '红心', d: '方块', c: '梅花' };
+function cardHtml(c, cls = '') {
+  if (c === undefined) return `<div class="card slot ${cls}"></div>`;
+  if (c === null) return `<div class="card back ${cls}" aria-label="背面朝上的牌"></div>`;
+  const s = SUITS[suitOf(c)];
+  const r = RANK_LABEL[rankOf(c)];
+  return `<div class="card ${s === 'h' || s === 'd' ? 'red' : ''} ${cls}" aria-label="${SUIT_CN[s]}${r}"><span class="r">${r}</span><span class="s">${SUIT_SYMBOL[s]}</span></div>`;
+}
+export { cardHtml };
+
+let toastTimer;
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), 3800);
+}
+
+const nameOf = (seat) => (seat === 0 ? '你' : S.game.players[seat].name);
+const hidden = (p) => !!(p.secret && S.game && !S.game.revealed);
+const personaKey = (p) => (p.kind === 'human' ? 'human' : p.kind === 'llm' ? 'llm' : hidden(p) ? 'anon' : p.style);
+const styleName = (p) => {
+  if (p.kind === 'human') return '';
+  const st = hidden(p) ? '类型未知' : (STYLES[p.style]?.name || '') + (p.secret ? '（随机）' : '');
+  return p.kind === 'llm' ? `${st} · 模型` : st;
+};
+const avatarOf = (p) => avatar(personaKey(p), p.kind === 'llm' || hidden(p) ? BOT_COLORS[(p.seat || 0) % BOT_COLORS.length] : undefined);
+
+function revealStyles(silent) {
+  const g = S.game;
+  if (!g || g.revealed || !g.players.some((p) => p.secret)) return;
+  g.revealed = true;
+  if (!silent) toast('对手类型：' + g.players.filter((p) => p.secret).map((p) => `${p.name} = ${STYLES[p.style].name}`).join('，'));
+}
+
+// ---------- 牌局循环 ----------
+let token = 0;
+function schedule(fn, ms) {
+  const t = ++token;
+  setTimeout(() => { if (t === token) fn(); }, ms);
+}
+
+function step() {
+  render();
+  const g = S.game;
+  if (!g || S.over) return;
+  if (g.stage === 'complete') return onHandComplete();
+  if (g.roundOver) return schedule(() => { E.advance(g); step(); }, 800);
+  const p = g.players[g.toAct];
+  if (p.kind === 'human') return prepareHumanTurn();
+  schedule(() => botAct(g.toAct), 650 + Math.random() * 450);
+}
+
+async function botAct(seat) {
+  const g = S.game;
+  if (!g || g.toAct !== seat) return;
+  const p = g.players[seat];
+  const hand = g.handNo;
+  const view = E.viewFor(g, seat);
+  let res = null;
+  let say = '';
+  if (S.lesson) {
+    const list = SCRIPT.bot[g.stage] || [];
+    const i = S.lesson.bot[g.stage] || 0;
+    if (list[i]) { res = { action: list[i], reasons: list[i].why ? [list[i].why] : [], src: 'script' }; S.lesson.bot[g.stage] = i + 1; }
+  } else if (p.kind === 'llm' && brainUsable(p.brain) && !(S.settings.saveFolded && g.players[0].folded)) {
+    S.thinking = seat;
+    S.llmCtrl = new AbortController();
+    render();
+    try {
+      const r = await brainDecide(p.brain, view, { signal: S.llmCtrl.signal, tier: S.settings.tier });
+      res = { action: r.action, reasons: r.why ? [r.why] : [], src: 'llm', by: brainName(p.brain) };
+      say = r.say;
+    } catch (e) {
+      onBrainError(p.brain, e);
+    }
+    S.thinking = -1;
+    S.llmCtrl = null;
+    if (S.game !== g || g.handNo !== hand || g.toAct !== seat) return;
+  }
+  if (!res) {
+    const d = decide(view, p.style || 'pro');
+    res = { action: d.action, reasons: d.reasons, src: p.kind === 'llm' ? 'fallback' : 'rule' };
+  }
+  const la = E.legalActions(g);
+  const action = E.normalizeAction(g, res.action);
+  const label = actionLabel(action, la);
+  S.notes.push({ seat, stage: g.stage, label, reasons: res.reasons, src: res.src, by: res.by });
+  if (say) setSay(seat, say);
+  E.applyAction(g, seat, action);
+  step();
+}
+
+function onBrainError(brain, e) {
+  const code = e && e.code ? e.code : 'upstream';
+  const name = brainName(brain);
+  if (code === 'cancelled') return toast(`已跳过 ${name}，这一步由规则代打`);
+  if (isFatal(code) || (brain === 'page-claude' && code === 'rate_limited')) {
+    S.off[brain] = code;
+    toast(`${name}：${ERROR_TEXT[code] || e.message || '暂时不可用'}。这一局里它的座位改由规则代打。`);
+  } else toast(`${name} 这一步没给出有效答复（${ERROR_TEXT[code] || code}），由规则代打`);
+}
+
+function setSay(seat, text) {
+  S.says[seat] = { text, until: Date.now() + 4500 };
+  setTimeout(render, 4600);
+}
+
+function prepareHumanTurn() {
+  const g = S.game;
+  const la = E.legalActions(g);
+  const key = g.handNo + ':' + g.log.length;
+  if (S.adviceKey !== key) {
+    S.adviceKey = key;
+    S.advice = null;
+    S.adviceAsked = false;
+    S.claudeText = '';
+    S.raiseTo = la.canRaise ? defaultRaise(la) : 0;
+    if (S.lesson) {
+      const exp = SCRIPT.steps[S.lesson.step]?.expect;
+      if (exp && exp.type === 'raise') S.raiseTo = exp.amount;
+    }
+  }
+  render();
+  if (!S.lesson && S.settings.assist !== 'off' && (S.settings.assist === 'auto' || S.adviceAsked) && !S.advice) computeAdvice();
+}
+
+function computeAdvice() {
+  const g = S.game;
+  const key = S.adviceKey;
+  setTimeout(() => {
+    if (S.game !== g || S.adviceKey !== key || g.toAct !== 0) return;
+    S.advice = advise(E.viewFor(g, 0));
+    if (S.advice && S.advice.action.type === 'raise') S.raiseTo = S.advice.action.amount;
+    render();
+  }, 20);
+}
+
+function defaultRaise(la) {
+  const pot = la.pot;
+  const to = la.isBet ? Math.round((pot * 2) / 3 / 10) * 10 : la.currentBet * 3;
+  return Math.max(la.minTo, Math.min(la.maxTo, to));
+}
+
+function humanAct(action) {
+  const g = S.game;
+  if (!g || g.toAct !== 0 || g.roundOver) return;
+  const la = E.legalActions(g);
+  if (action.type === 'raise') {
+    let to = Math.round(Number(action.amount));
+    if (!Number.isFinite(to)) to = la.minTo;
+    action = { type: 'raise', amount: Math.max(la.minTo, Math.min(la.maxTo, to)) };
+  }
+  if (S.lesson) {
+    const st = SCRIPT.steps[S.lesson.step];
+    const exp = st && st.expect;
+    if (exp && (exp.type !== action.type || (exp.type === 'raise' && exp.amount !== action.amount))) {
+      S.lesson.msg = `这一步先按提示来：请点「${actionLabel(exp, la)}」。`;
+      S.lesson.shake = Date.now();
+      return render();
+    }
+    S.lesson.msg = st ? st.after : '';
+    S.lesson.step++;
+  }
+  S.notes.push({ seat: 0, stage: g.stage, label: actionLabel(action, la), reasons: [], src: 'human' });
+  E.applyAction(g, 0, action);
+  step();
+}
+
+function onHandComplete() {
+  const g = S.game;
+  if (S.lesson) {
+    S.lesson.done = true;
+    markDone(SCRIPT.lessonId);
+    return render();
+  }
+  if (S.practice) markDone(5);
+  const alive = g.players.filter((p) => p.chips > 0);
+  if (g.players[0].chips <= 0) S.over = 'lose';
+  else if (alive.length === 1) S.over = 'win';
+  if (S.over) revealStyles(true);
+  render();
+}
+
+function nextHand() {
+  const g = S.game;
+  if (!g || g.stage !== 'complete' || S.over) return;
+  S.notes = [];
+  S.says = {};
+  S.claudeText = '';
+  E.startHand(g);
+  step();
+}
+
+function newGame(seats = S.settings.seats) {
+  const chips = S.settings.chips;
+  const players = [{ name: '玩家', kind: 'human', chips }];
+  const used = {};
+  const pool = MYSTERY_NAMES.slice().sort(() => Math.random() - 0.5);
+  for (const { style: chosen, brain } of seats) {
+    if (!chosen) continue;
+    const model = brain && brain !== 'rule';
+    const secret = chosen === 'random';
+    const style = secret ? STYLE_KEYS[Math.floor(Math.random() * STYLE_KEYS.length)] : chosen;
+    let name = model ? brainName(brain) : secret ? pool.pop() : PERSONAS[style].name;
+    used[name] = (used[name] || 0) + 1;
+    if (used[name] > 1) name += used[name];
+    players.push({ name, kind: model ? 'llm' : 'bot', style, secret, brain: model ? brain : 'rule', chips });
+  }
+  if (players.length < 2) return toast('至少要选 1 位对手');
+  S.off = {};
+  S.lesson = null;
+  S.practice = false;
+  S.over = null;
+  S.setup = false;
+  S.notes = [];
+  S.says = {};
+  S.game = E.createGame({ players, sb: 10, bb: 20 });
+  E.startHand(S.game, { button: Math.floor(Math.random() * players.length) });
+  const cl = players.findIndex((p) => p.brain === 'page-claude');
+  if (cl > 0 && brainUsable('page-claude')) llmGreeting().then((t) => setSay(cl, t)).catch((e) => onBrainError('page-claude', e));
+  setView('play');
+  step();
+}
+
+function startLessonHand() {
+  S.over = null;
+  S.setup = false;
+  S.notes = [];
+  S.says = {};
+  S.game = E.createGame({ players: SCRIPT.players, sb: 10, bb: 20, seed: 1 });
+  E.startHand(S.game, { button: SCRIPT.button, rig: SCRIPT.rig });
+  S.lesson = { id: SCRIPT.lessonId, step: 0, bot: {}, msg: '', done: false };
+  S.practice = false;
+  setView('play');
+  step();
+}
+
+function startPractice() {
+  S.settings.assist = 'auto';
+  newGame([{ style: 'rock', brain: 'rule' }, { style: 'station', brain: 'rule' }]);
+  S.practice = true;
+}
+
+function markDone(id) {
+  if (S.progress[id]) return;
+  S.progress[id] = true;
+  store.set('progress', S.progress);
+}
+
+// ---------- 渲染：牌桌 ----------
+const LAYOUT = {
+  wide: {
+    seat: [[50, 90], [9, 66], [17, 14], [50, 5], [83, 14], [91, 66]],
+    bet: [[50, 69], [25, 60], [30, 33], [50, 25], [70, 33], [75, 60]],
+    dealer: [[61, 78], [19, 50], [27, 25], [39, 17], [73, 25], [81, 50]],
+  },
+  tall: { // 窄屏：下注额放进座位信息里，不浮在桌面上
+    seat: [[50, 91], [15, 72], [15, 22], [50, 6], [85, 22], [85, 72]],
+    bet: null,
+    dealer: [[67, 84], [30, 64], [30, 12], [64, 4], [70, 12], [70, 64]],
+  },
+};
+const SLOT_SETS = { 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 5], 5: [0, 1, 2, 4, 5], 6: [0, 1, 2, 3, 4, 5] };
+const narrow = window.matchMedia('(max-width:640px)');
+narrow.addEventListener?.('change', () => render());
+
+function lastStreetAction(g, seat) {
+  for (let i = g.log.length - 1; i >= 0; i--) {
+    const e = g.log[i];
+    if (e.t === 'street') return null;
+    if (e.t === 'act' && e.seat === seat) return actionLabel({ type: e.a === 'bet' ? 'raise' : e.a, amount: e.to }, { isBet: e.a === 'bet', callAmount: e.amount, callIsAllIn: e.allIn, maxTo: e.allIn ? e.to : -1 });
+    if (e.t === 'blind' && e.seat === seat) return e.kind === 'sb' ? '小盲' : '大盲';
+  }
+  return null;
+}
+
+const chipColor = (v) => (v >= 500 ? '#1b1416' : v >= 100 ? '#2e4d6b' : v >= 25 ? '#c8213a' : '#e8e0d0');
+
+function renderTable() {
+  const g = S.game;
+  const L = narrow.matches ? LAYOUT.tall : LAYOUT.wide;
+  const seatsEl = $('seats');
+  if (!g) {
+    seatsEl.innerHTML = '';
+    $('board').innerHTML = [0, 1, 2, 3, 4].map(() => cardHtml(undefined)).join('');
+    $('pot').textContent = '';
+    $('table-msg').textContent = '';
+    return;
+  }
+  const slots = SLOT_SETS[g.players.length];
+  const done = g.stage === 'complete';
+  const won = (done && g.results && g.results.won) || {};
+  const showdown = done && g.results && g.results.showdown;
+  let html = '';
+  g.players.forEach((p, i) => {
+    const slot = slots[i];
+    const [x, y] = L.seat[slot];
+    const me = i === 0;
+    const turn = !done && g.toAct === i && !g.roundOver;
+    const cls = ['seat', me && 'me', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
+    let cards = '';
+    if (!p.out && p.hole.length) {
+      const visible = me || (done && p.shown);
+      const best = showdown && p.shown && p.best5 ? new Set(p.best5) : null;
+      cards = p.hole.map((c) => cardHtml(visible ? c : null, (me ? '' : 'sm') + (best ? (best.has(c) ? ' best' : ' dim') : ''))).join('');
+    }
+    let status = '';
+    let scls = '';
+    if (p.out) status = '离桌';
+    else if (won[i]) { status = `赢 ${fmt(won[i])}`; scls = 'win'; }
+    else if (done && p.shown && p.handName) status = p.handName;
+    else if (turn && S.thinking === i) { status = `${brainName(p.brain)} 思考中…`; scls = 'think'; }
+    else if (turn) { status = me ? '轮到你' : '思考中…'; scls = 'think'; }
+    else if (p.folded) status = '弃牌';
+    else if (p.allIn) status = '全下';
+    else status = lastStreetAction(g, i) || '';
+    if (done && won[i] && p.shown && p.handName) status += '·' + p.handName;
+    const side = x > 70 ? ' r' : x < 30 ? ' l' : '';
+    const say = S.says[i] && S.says[i].until > Date.now() ? `<div class="say${side}">“${esc(S.says[i].text)}”</div>` : '';
+    html += `<div class="${cls}" style="left:${x}%;top:${y}%">
+      ${say}<div class="hole">${cards}</div>
+      <div class="plate"><div class="avatar">${avatarOf(p)}</div>
+        <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
+      ${me ? '' : `<div class="tag">${esc(styleName(p))}</div>`}
+      <div class="status ${scls}">${esc(status)}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
+    if (L.bet && p.bet > 0) {
+      const [bx, by] = L.bet[slot];
+      html += `<div class="bet" style="left:${bx}%;top:${by}%"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>`;
+    }
+  });
+  const [dx, dy] = L.dealer[slots[g.button]];
+  html += `<div class="dealer" style="left:${dx}%;top:${dy}%" title="庄家按钮">D</div>`;
+  seatsEl.innerHTML = html;
+
+  const bestBoard = showdown ? new Set(Object.keys(won).flatMap((s) => g.players[s].best5 || [])) : null;
+  const prevCount = $('board').children.length && $('board').dataset.n ? +$('board').dataset.n : 0;
+  $('board').innerHTML = [0, 1, 2, 3, 4]
+    .map((k) => (k < g.board.length ? cardHtml(g.board[k], 'lg' + (k >= prevCount ? ' deal' : '') + (bestBoard ? (bestBoard.has(g.board[k]) ? ' best' : ' dim') : '')) : cardHtml(undefined, 'lg')))
+    .join('');
+  $('board').dataset.n = g.board.length;
+  const pot = E.totalPot(g) - g.players.reduce((a, p) => a + p.bet, 0);
+  $('pot').textContent = done ? '' : `底池 ${fmt(E.totalPot(g))}${pot !== E.totalPot(g) && pot > 0 ? `（已收 ${fmt(pot)}）` : ''}`;
+  let msg = '';
+  if (done && g.results) {
+    msg = Object.entries(g.results.won)
+      .map(([s, amt]) => `${nameOf(+s)} 赢得 ${fmt(amt)}${g.results.showdown && g.players[s].handName ? ' · ' + g.players[s].handName : ''}`)
+      .join('；');
+    if (g.results.pots.length > 1) msg += `（含 ${g.results.pots.length - 1} 个边池）`;
+    if (!g.results.showdown) msg += '，其他人都弃牌了';
+  } else if (S.thinking >= 0) msg = `${g.players[S.thinking].name} 正在想……`;
+  $('table-msg').textContent = msg;
+}
+
+// ---------- 渲染：操作区 ----------
+function renderActions() {
+  const el = $('actions');
+  const g = S.game;
+  if (!g) {
+    el.innerHTML = `<div class="note">选好对手后点「开始对局」。不熟悉规则的话，先去「新手教程」。</div>`;
+    return;
+  }
+  if (S.over) {
+    const sec = g.players.filter((p) => p.secret);
+    el.innerHTML = `<div class="note">${S.over === 'win' ? '你赢下了整张桌子的筹码！' : '你的筹码输光了。'}${sec.length ? `<br><span class="muted">对手类型：${sec.map((p) => `${esc(p.name)} = ${STYLES[p.style].name}`).join('，')}</span>` : ''}</div>
+      <button class="btn primary" id="a-again">${sec.length ? '同样设置再来一局（重新随机）' : '同样的对手再来一局'}</button><button class="btn ghost" id="a-setup">换对手</button>`;
+    return;
+  }
+  if (g.stage === 'complete') {
+    if (S.lesson) {
+      el.innerHTML = `<div class="note">这一课完成了。</div><button class="btn primary" id="a-next-lesson">下一课</button><button class="btn ghost" id="a-replay">再练一次</button>`;
+      return;
+    }
+    const delta = g.results?.won?.[0] || 0;
+    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}看看右边的牌局记录，复盘一下机器人的想法。</div>
+      <button class="btn primary" id="a-next">下一手（N）</button>`;
+    return;
+  }
+  const p = g.players[g.toAct];
+  if (g.roundOver || !p || p.kind !== 'human') {
+    const who = g.roundOver ? '发牌中…' : `等待 ${p.name} 行动…`;
+    el.innerHTML = `<div class="note">${esc(who)}</div>${S.thinking >= 0 ? `<button class="btn ghost" id="a-skip">跳过 ${esc(g.players[S.thinking].name)}，改用规则</button>` : ''}`;
+    return;
+  }
+  const la = E.legalActions(g);
+  const rec = S.advice && S.settings.assist !== 'off' && !S.lesson ? S.advice.action.type : null;
+  const exp = S.lesson ? SCRIPT.steps[S.lesson.step]?.expect?.type : null;
+  const mark = (t) => ((rec === t || exp === t) ? ' rec' : '');
+  let h = '';
+  if (la.canCall) h += `<button class="btn fold${mark('fold')}" id="a-fold">弃牌（F）</button>`;
+  h += la.canCheck
+    ? `<button class="btn call${mark('check')}" id="a-check">过牌（C）</button>`
+    : `<button class="btn call${mark('call')}" id="a-call">跟注 ${fmt(la.callAmount)}${la.callIsAllIn ? '·全下' : ''}（C）</button>`;
+  if (la.canRaise) {
+    const to = Math.max(la.minTo, Math.min(la.maxTo, S.raiseTo || la.minTo));
+    const word = to === la.maxTo ? '全下' : la.isBet ? '下注' : '加注到';
+    h += `<div class="raisebox">
+      <div class="presets">${[['最小', 'min'], ['½池', 0.5], ['⅔池', 0.667], ['1 池', 1], ['全下', 'max']].map(([t, v]) => `<button data-preset="${v}">${t}</button>`).join('')}</div>
+      <input type="range" id="a-range" min="${la.minTo}" max="${la.maxTo}" step="${Math.max(1, g.bb / 2)}" value="${to}" aria-label="加注金额">
+      <input type="number" id="a-amt" min="${la.minTo}" max="${la.maxTo}" value="${to}" aria-label="加注到多少">
+      <button class="btn raise${mark('raise')}" id="a-raise">${word} <span id="a-raise-v">${fmt(to)}</span>（R）</button></div>`;
+  }
+  el.innerHTML = h;
+}
+
+function presetAmount(v) {
+  const la = E.legalActions(S.game);
+  if (v === 'min') return la.minTo;
+  if (v === 'max') return la.maxTo;
+  const frac = Number(v);
+  const raw = la.isBet ? la.pot * frac : la.currentBet + (la.pot + la.toCall) * frac;
+  const unit = Math.max(1, S.game.bb / 2);
+  return Math.max(la.minTo, Math.min(la.maxTo, Math.round(raw / unit) * unit));
+}
+
+function setRaise(v) {
+  const la = E.legalActions(S.game);
+  if (!la || !la.canRaise) return;
+  let to = Math.round(Number(v));
+  if (!Number.isFinite(to)) return;
+  if (to > la.maxTo - Math.max(1, S.game.bb / 4)) to = la.maxTo;
+  S.raiseTo = Math.max(la.minTo, Math.min(la.maxTo, to));
+  const r = $('a-range'), n = $('a-amt'), lab = $('a-raise-v');
+  if (r) r.value = S.raiseTo;
+  if (n && document.activeElement !== n) n.value = S.raiseTo;
+  if (lab) {
+    lab.textContent = fmt(S.raiseTo);
+    lab.parentElement.firstChild.textContent = (S.raiseTo === la.maxTo ? '全下' : la.isBet ? '下注' : '加注到') + ' ';
+  }
+}
+
+// ---------- 渲染：助手 / 教练 ----------
+const pct = (x) => Math.round(x * 100) + '%';
+function renderAssist() {
+  const el = $('assist');
+  if (S.lesson) {
+    const g = S.game;
+    let text;
+    if (S.lesson.done) text = SCRIPT.outro;
+    else if (g.toAct === 0 && !g.roundOver) text = (S.lesson.msg && S.lesson.msg.startsWith('这一步先') ? S.lesson.msg + '\n\n' : '') + SCRIPT.steps[S.lesson.step].text;
+    else text = S.lesson.msg || SCRIPT.intro;
+    el.className = 'card-panel coach' + (S.lesson.shake && Date.now() - S.lesson.shake < 500 ? ' shake' : '');
+    el.innerHTML = `<header><h2>教练</h2><span class="muted">第 ${SCRIPT.lessonId} 课 · 一手牌怎么打</span></header><div class="say-big">${esc(text)}</div>`;
+    return;
+  }
+  el.className = 'card-panel';
+  const mode = S.settings.assist;
+  let body = '';
+  const g = S.game;
+  const myTurn = g && g.stage !== 'complete' && g.toAct === 0 && !g.roundOver;
+  if (mode === 'off') body = `<p class="muted">助手已关闭。</p>`;
+  else if (!g) body = `<p class="muted">轮到你时，助手会根据你的牌、位置和对手的动作，估算胜率和底池赔率，并说明理由。</p>`;
+  else if (!myTurn) body = `<p class="muted">轮到你时给出建议。</p>`;
+  else if (!S.advice && mode === 'ask' && !S.adviceAsked) body = `<p class="muted">先自己想一想，再看助手怎么说。</p><button class="btn ghost" id="as-show">看建议（H）</button>`;
+  else if (!S.advice) body = `<p class="muted">计算中……</p>`;
+  else {
+    const a = S.advice;
+    const eqBar = a.equity != null ? `<div class="bar"><span>你的胜率</span><i><b style="width:${pct(a.equity)}"></b></i><span>${pct(a.equity)}</span></div>` : '';
+    const needBar = a.potOdds > 0 && a.equity != null ? `<div class="bar need"><span>需要胜率</span><i><b style="width:${pct(a.potOdds)}"></b></i><span>${pct(a.potOdds)}</span></div>` : '';
+    body = `<div class="muted">${esc(a.position)} · ${esc(a.holeText)} · ${esc(a.hand)}</div>
+      <div class="rec-label">${esc(a.label)}</div>
+      <div class="bars">${eqBar}${needBar}</div>
+      <ul class="reasons">${a.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
+      ${explainChoices().length ? `<div class="explain"><select id="as-brain" aria-label="请哪个模型讲解">${explainChoices().map(([v, t]) => `<option value="${esc(v)}" ${v === S.settings.explainBrain ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+        <button class="btn ghost" id="as-claude" ${S.claudeBusy ? 'disabled' : ''}>${S.claudeBusy ? '正在讲解…' : '请它讲讲这一步'}</button></div>` : ''}
+      ${S.claudeText ? `<div class="claude-out">${esc(S.claudeText)}</div>` : ''}
+      <p class="muted" style="margin:8px 0 0">胜率是按对手动作推测其范围后模拟出来的估计值，不是确定结果。</p>`;
+  }
+  el.innerHTML = `<header><h2>助手</h2>
+    <label class="switch"><span>建议</span><select id="as-mode" aria-label="助手显示方式">
+      <option value="auto" ${mode === 'auto' ? 'selected' : ''}>自动显示</option>
+      <option value="ask" ${mode === 'ask' ? 'selected' : ''}>点一下再看</option>
+      <option value="off" ${mode === 'off' ? 'selected' : ''}>关闭</option></select></label></header>${body}`;
+}
+
+function renderLog() {
+  const g = S.game;
+  if (!g) { $('log').innerHTML = '<li class="muted">还没开始。</li>'; $('notes').innerHTML = ''; return; }
+  const lines = logLines(E.viewFor(g, 0), nameOf);
+  $('log').innerHTML = `<li class="muted">第 ${g.handNo} 手 · 盲注 ${g.sb}/${g.bb}</li>` + lines.map((l) => `<li class="${l.kind}">${esc(l.text)}</li>`).join('');
+  $('log').scrollTop = 1e6;
+  if (g.stage === 'complete' && S.notes.some((n) => n.seat !== 0)) {
+    const SRC = { rule: '规则', fallback: '模型没答上，规则代打', script: '教程预设' };
+    const anyHidden = S.notes.some((n) => n.seat !== 0 && hidden(g.players[n.seat]));
+    $('notes').innerHTML = `<details class="notes" open><summary>复盘：对手这手是怎么想的</summary>${S.notes
+      .filter((n) => n.seat !== 0)
+      .map((n) => {
+        const hide = hidden(g.players[n.seat]); // 理由里会带出风格，揭晓前不显示
+        return `<div class="n"><b>${esc(nameOf(n.seat))}</b> · ${esc(E.STREET_NAMES[n.stage])} · ${esc(n.label)}${hide ? ' <span class="muted">（类型未揭晓）</span>' : SRC[n.src] || n.by ? ` <span class="muted">（${esc(n.by || SRC[n.src])}）</span>` : ''}
+        ${!hide && n.reasons && n.reasons.length ? `<ul class="reasons">${n.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</div>`;
+      })
+      .join('')}${anyHidden ? '<button class="btn ghost" id="a-reveal">揭晓对手类型（这一局不再隐藏）</button>' : ''}</details>`;
+  } else $('notes').innerHTML = '';
+}
+
+// ---------- 渲染：开局设置 ----------
+function renderOverlay() {
+  const ov = $('overlay');
+  if (!(S.setup || !S.game)) { ov.hidden = true; return; }
+  ov.hidden = false;
+  const seats = S.settings.seats;
+  const anyModel = seats.some((x) => x.style && x.brain !== 'rule');
+  const rows = seats
+    .map((x, i) => {
+      const model = x.style && x.brain !== 'rule';
+      const rnd = x.style === 'random';
+      const name = !x.style ? '空座' : model ? brainName(x.brain) : rnd ? '随机' : PERSONAS[x.style].name;
+      const gameSeat = 1 + seats.slice(0, i).filter((y) => y.style).length; // 开局后坐的位置，头像颜色和桌上一致
+      const av = !x.style ? '' : avatar(model ? 'llm' : rnd ? 'anon' : x.style, model || rnd ? BOT_COLORS[gameSeat % BOT_COLORS.length] : undefined);
+      return `<div class="seat-row"><div class="avatar">${av}</div><b>${esc(name)}</b>
+      <select data-style="${i}" aria-label="第 ${i + 1} 个座位的风格">${STYLE_OPTIONS.map(([v, t]) => `<option value="${v}" ${v === x.style ? 'selected' : ''}>${t}${v === 'random' ? ' · ' + RANDOM_DESC : v ? ' · ' + STYLES[v].desc : ''}</option>`).join('')}</select>
+      <select data-brain="${i}" aria-label="第 ${i + 1} 个座位由谁来打" ${x.style ? '' : 'disabled'}>${brainOptions(x.brain).map(([v, t, dis]) => `<option value="${esc(v)}" ${v === x.brain ? 'selected' : ''} ${dis && v !== x.brain ? 'disabled' : ''}>${esc(t)}</option>`).join('')}</select></div>`;
+    })
+    .join('');
+  const noServer = S.brains === null;
+  ov.innerHTML = `<div class="dialog" role="dialog" aria-label="开局设置"><h2>开一桌</h2>
+    <p class="muted">选 1 到 5 位对手。每个座位选一种<b>风格</b>，再选<b>由谁来打</b>：规则机器人，或者接一个大模型 / 外部扑克 AI。接模型的座位会把风格当作"人设"，模型出错时按这个风格由规则代打。盲注 10/20，筹码是虚拟的。</p>
+    <div class="seat-head"><span></span><span></span><span>风格</span><span>由谁来打</span></div>
+    <div class="seat-rows">${rows}</div>
+    <div class="seat-tools"><button class="btn ghost small" id="set-all-random">有人的座位全部改成随机</button><span class="muted">选"随机"的座位开局才抽风格，桌上不显示类型、名字和头像也不透露；助手和其他机器人同样不知道。输光、赢光或点"揭晓"后公开。</span></div>
+    ${noServer ? '<p class="muted">想接 Gemini、GPT / Codex、DeepSeek、本地模型或外部扑克 AI？要在自己电脑上运行项目自带的小服务器（见 README）：发布在网页上的版本只能调用 Claude，浏览器会拦下发往其他网站的请求。</p>' : ''}
+    <div class="fields">
+      <label class="field">起始筹码<select id="set-chips">${[[1000, '50 个大盲（1,000）'], [2000, '100 个大盲（2,000）'], [4000, '200 个大盲（4,000）']].map(([v, t]) => `<option value="${v}" ${S.settings.chips === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label class="field">助手<select id="set-assist">${[['auto', '自动显示建议'], ['ask', '点一下再看'], ['off', '关闭']].map(([v, t]) => `<option value="${v}" ${S.settings.assist === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      ${seats.some((x) => x.style && x.brain === 'page-claude') ? `<label class="field">网页内置 Claude 出牌<select id="set-tier"><option value="quick" ${S.settings.tier === 'quick' ? 'selected' : ''}>快（几秒）</option><option value="default" ${S.settings.tier === 'default' ? 'selected' : ''}>深思（可能半分钟以上）</option></select></label>` : ''}
+    </div>
+    ${anyModel ? `<label class="switch"><input type="checkbox" id="set-save" ${S.settings.saveFolded ? 'checked' : ''}> 我弃牌后，模型座位改由规则代打（省调用次数）</label>
+      <p class="muted">模型座位每轮到它就调用一次：网页内置 Claude 用的是你自己的 Claude 用量，服务器上的模型用的是你配置的 API key。出错不会自动重试，这一步直接由规则代打；思考时可以点"跳过"。</p>` : ''}
+    <div class="big-start"><button class="btn primary" id="set-start">开始对局</button>${S.game ? '<button class="btn ghost" id="set-cancel">取消</button>' : ''}</div></div>`;
+}
+
+// ---------- 渲染：教程 ----------
+function renderLearn() {
+  $('lesson-list').innerHTML = LESSONS.map((l) => `<li class="${S.progress[l.id] ? 'done' : ''}"><button data-lesson="${l.id}" aria-current="${S.lessonId === l.id}">
+    <span class="num">${S.progress[l.id] ? '✓' : l.id}</span><span><b>${esc(l.title)}</b><small>${esc(l.sub)}</small></span></button></li>`).join('');
+  renderLesson(S.lessonId, $('stage'), {
+    startLessonHand,
+    startPractice,
+    markDone: (id) => { markDone(id); renderLearnList(); },
+    cardHtml,
+  });
+}
+function renderLearnList() {
+  document.querySelectorAll('#lesson-list li').forEach((li) => {
+    const id = +li.querySelector('button').dataset.lesson;
+    li.className = S.progress[id] ? 'done' : '';
+    li.querySelector('.num').textContent = S.progress[id] ? '✓' : id;
+  });
+}
+
+function render() {
+  if (S.view === 'play') {
+    renderTable();
+    renderActions();
+    renderAssist();
+    renderLog();
+    renderOverlay();
+  }
+}
+
+function setView(v) {
+  S.view = v;
+  $('view-learn').hidden = v !== 'learn';
+  $('view-play').hidden = v !== 'play';
+  $('tab-learn').setAttribute('aria-current', v === 'learn' ? 'page' : 'false');
+  $('tab-play').setAttribute('aria-current', v === 'play' ? 'page' : 'false');
+  if (v === 'learn') renderLearn();
+  else render();
+  store.set('view', v);
+}
+
+// ---------- 事件 ----------
+function bind() {
+  $('tab-learn').onclick = () => setView('learn');
+  $('tab-play').onclick = () => { if (S.lesson && S.lesson.done) { S.lesson = null; S.game = null; } setView('play'); };
+  $('lesson-list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-lesson]');
+    if (!b) return;
+    S.lessonId = +b.dataset.lesson;
+    renderLearn();
+    $('stage').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  });
+  $('btn-setup').onclick = () => { S.setup = true; render(); };
+
+  $('view-play').addEventListener('click', (e) => {
+    const t = e.target.closest('button');
+    if (!t) return;
+    const id = t.id;
+    if (id === 'a-fold') humanAct({ type: 'fold' });
+    else if (id === 'a-check') humanAct({ type: 'check' });
+    else if (id === 'a-call') humanAct({ type: 'call' });
+    else if (id === 'a-raise') humanAct({ type: 'raise', amount: S.raiseTo });
+    else if (t.dataset.preset) setRaise(presetAmount(t.dataset.preset));
+    else if (id === 'a-next') nextHand();
+    else if (id === 'a-skip') S.llmCtrl?.abort();
+    else if (id === 'a-again') newGame();
+    else if (id === 'a-reveal') { revealStyles(); render(); }
+    else if (id === 'set-all-random') { for (const x of S.settings.seats) if (x.style) x.style = 'random'; render(); }
+    else if (id === 'a-setup') { S.over = null; S.setup = true; render(); }
+    else if (id === 'a-next-lesson') { S.lesson = null; S.game = null; S.lessonId = SCRIPT.lessonId + 1; setView('learn'); }
+    else if (id === 'a-replay') startLessonHand();
+    else if (id === 'as-show') { S.adviceAsked = true; computeAdvice(); render(); }
+    else if (id === 'as-claude') askClaude();
+    else if (id === 'set-start') {
+      if (!S.settings.seats.some((x) => x.style)) return toast('至少要选 1 位对手');
+      store.set('settings', S.settings);
+      newGame();
+    } else if (id === 'set-cancel') { S.setup = false; render(); }
+  });
+  $('view-play').addEventListener('input', (e) => {
+    if (e.target.id === 'a-range') setRaise(e.target.value);
+    else if (e.target.id === 'a-amt') setRaise(e.target.value);
+  });
+  $('view-play').addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.dataset.style != null) { S.settings.seats[+t.dataset.style].style = t.value; render(); }
+    else if (t.dataset.brain != null) { S.settings.seats[+t.dataset.brain].brain = t.value; render(); }
+    else if (t.id === 'set-save') S.settings.saveFolded = t.checked;
+    else if (t.id === 'as-brain') { S.settings.explainBrain = t.value; store.set('settings', S.settings); }
+    else if (t.id === 'set-chips') S.settings.chips = +t.value;
+    else if (t.id === 'set-assist') S.settings.assist = t.value;
+    else if (t.id === 'set-tier') S.settings.tier = t.value;
+    else if (t.id === 'as-mode') {
+      S.settings.assist = t.value;
+      store.set('settings', S.settings);
+      if (t.value === 'auto' && S.game && S.game.toAct === 0 && !S.advice) computeAdvice();
+      render();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (S.view !== 'play' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) return;
+    const k = e.key.toLowerCase();
+    const g = S.game;
+    if (k === 'n') return nextHand();
+    if (!g || g.toAct !== 0 || g.roundOver) return;
+    const la = E.legalActions(g);
+    if (k === 'f' && la.canCall) humanAct({ type: 'fold' });
+    else if (k === 'c') humanAct({ type: la.canCheck ? 'check' : 'call' });
+    else if (k === 'r' && la.canRaise) humanAct({ type: 'raise', amount: S.raiseTo });
+    else if (k === 'h' && S.settings.assist === 'ask') { S.adviceAsked = true; computeAdvice(); render(); }
+  });
+}
+
+// 能做文字讲解的模型（外部扑克 AI 不行）
+function explainChoices() {
+  const out = [];
+  if (S.sample && !S.off['page-claude']) out.push(['page-claude', 'Claude（网页内置）']);
+  for (const b of S.brains || []) if (b.ready && b.type !== 'http' && !S.off['srv:' + b.id]) out.push(['srv:' + b.id, b.name]);
+  return out;
+}
+
+async function askClaude() {
+  const g = S.game;
+  if (!S.advice || S.claudeBusy || !g) return;
+  const choices = explainChoices();
+  const brain = choices.some((c) => c[0] === S.settings.explainBrain) ? S.settings.explainBrain : choices[0]?.[0];
+  if (!brain) return;
+  S.claudeBusy = true;
+  S.claudeText = '';
+  const key = S.adviceKey;
+  render();
+  try {
+    await brainExplain(brain, E.viewFor(g, 0), S.advice, {
+      onText: ({ text }) => { if (S.adviceKey === key) { S.claudeText = text; renderAssist(); } },
+    });
+  } catch (e) {
+    const code = e && e.code;
+    if (e && e.text && S.adviceKey === key) S.claudeText = e.text + '\n（回答中断）';
+    toast(`${brainName(brain)}：${ERROR_TEXT[code] || '暂时没回应，可以稍后再试'}`);
+    if (isFatal(code)) S.off[brain] = code;
+  }
+  S.claudeBusy = false;
+  render();
+}
+
+// ---------- 启动 ----------
+function start(data = {}) {
+  const saved = store.get('settings', null);
+  if (saved) S.settings = { ...S.settings, ...saved };
+  if (data && data.v === 1) {
+    S.settings = { ...S.settings, ...(data.settings || {}) };
+    S.game = data.game || null;
+    S.lesson = data.lesson || null;
+    S.lessonId = data.lessonId || 1;
+    S.over = data.over || null;
+    S.view = data.view || 'learn';
+  } else {
+    S.view = store.get('view', Object.keys(S.progress).length ? 'play' : 'learn');
+  }
+  S.settings.seats = migrateSeats(S.settings.seats);
+  while (S.settings.seats.length < 5) S.settings.seats.push({ style: '', brain: 'rule' });
+  window.claude?.hot?.snapshot?.(() => ({ v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over }));
+  bind();
+  // 开局设置的遮罩从标题栏下方开始，标题栏里的页面切换始终能点
+  const hdr = document.querySelector('claude-header');
+  if (hdr) {
+    const setH = () => document.documentElement.style.setProperty('--hdr', hdr.getBoundingClientRect().height + 'px');
+    setH();
+    window.ResizeObserver ? new ResizeObserver(setH).observe(hdr) : window.addEventListener('resize', setH);
+  }
+  setView(S.view);
+  // 先知道哪些模型能用，再让恢复的牌局继续（否则第一步会被规则代打）
+  Promise.all([
+    getSample().then((s) => { S.sample = s; }),
+    getServerBrains().then((b) => { S.brains = b; }),
+  ]).then(() => {
+    if (S.game) step();
+    else if (S.view === 'play') render();
+  });
+}
+
+if (window.claude?.hot?.ready) window.claude.hot.ready(start);
+else start(window.claude?.hot?.data ?? {});

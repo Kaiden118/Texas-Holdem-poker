@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>德州扑克练习场</title>
+<meta name="claude:search" content="一个单机德州扑克练习游戏：先跟着新手教程学牌型、下注流程、位置和底池赔率，再和机器人对局。每个座位可以选打法风格，也可以设成随机、不公开类型；可以由规则机器人来打，也可以让 Claude 坐上去。牌局中有助手给出建议、胜率和理由。界面是深酒红色的牌桌、象牙白的扑克牌和卡通头像。也叫德扑练习、扑克教学、Texas Hold'em trainer。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=Noto+Serif+SC:wght@700;900&display=swap">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<claude-header>
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="6" width="15" height="21" rx="3" fill="#f4ede1" transform="rotate(-12 10 16)"/><rect x="13" y="5" width="15" height="21" rx="3" fill="#f4ede1" stroke="#1c1316" stroke-width="1.5" transform="rotate(10 20 16)"/><text x="21" y="20" font-size="11" text-anchor="middle" fill="#c8213a" transform="rotate(10 20 16)">♥</text></svg>德州扑克练习场</div>
+  <nav class="tabs" aria-label="页面">
+    <button id="tab-learn" aria-current="page">新手教程</button>
+    <button id="tab-play">对局</button>
+  </nav>
+</claude-header>
+<main>
+  <section id="view-learn" class="learn">
+    <ol class="lesson-list" id="lesson-list" aria-label="课程"></ol>
+    <article class="stage" id="stage"><h1>德州扑克练习场</h1><p>正在加载……</p></article>
+  </section>
+  <section id="view-play" class="play" hidden>
+    <div>
+      <div style="position:relative">
+        <div class="table" id="table">
+          <div class="felt"></div>
+          <div class="center"><div class="pot" id="pot"></div><div class="board" id="board"></div><div class="table-msg" id="table-msg" aria-live="polite"></div></div>
+          <div id="seats"></div>
+        </div>
+        <div class="overlay" id="overlay" hidden></div>
+      </div>
+      <div class="actions" id="actions"></div>
+    </div>
+    <aside class="side">
+      <section class="card-panel" id="assist" aria-live="polite"></section>
+      <section class="card-panel"><header><h2>牌局记录</h2><button class="btn ghost" id="btn-setup">重新开局</button></header>
+        <ul class="log" id="log"></ul><div id="notes"></div></section>
+    </aside>
+  </section>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+<script type="module" src="js/ui/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+{
+  "说明": "复制本文件为 brains.json 后修改。API key 只从环境变量读取（apiKeyEnv 写变量名），不会发给浏览器。模型名是示例，请换成你账号当前可用的模型。",
+  "brains": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "type": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "type": "openai",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model": "gemini-pro-latest",
+      "apiKeyEnv": "GEMINI_API_KEY"
+    },
+    {
+      "id": "gpt",
+      "name": "GPT",
+      "type": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "model": "gpt-5-mini",
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "type": "openai-responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "model": "gpt-5-codex",
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "type": "openai",
+      "baseUrl": "https://api.deepseek.com",
+      "model": "deepseek-chat",
+      "apiKeyEnv": "DEEPSEEK_API_KEY"
+    },
+    {
+      "id": "ollama",
+      "name": "本地模型",
+      "type": "openai",
+      "baseUrl": "http://localhost:11434/v1",
+      "model": "qwen2.5:14b"
+    },
+    {
+      "id": "mybot",
+      "name": "外部扑克 AI",
+      "type": "http",
+      "url": "http://localhost:9000/act"
+    }
+  ]
+}
