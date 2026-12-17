@@ -21,17 +21,7 @@
   - 风格：稳健、激进、跟注站、紧弱、均衡，或者“随机”（不公开是哪种）。
   - 由谁来打：规则机器人、网页内置 Claude、本地配置的模型（Gemini、GPT / Codex、Claude API、DeepSeek、Ollama 等），或者外部扑克 AI。
 
-![发牌和下注动画](docs/images/deal.webp)
-
-<table><tr>
-<td width="50%"><img src="docs/images/review.webp" alt="整局复盘：准确率、各评级数量和关键时刻"></td>
-<td width="50%"><img src="docs/images/review-step.webp" alt="逐步复盘：这一步的评级、更好的打法和理由"></td>
-</tr><tr>
-<td width="50%"><img src="docs/images/setup.webp" alt="开局设置：每个座位选风格和由谁来打"></td>
-<td width="50%"><img src="docs/images/lesson.webp" alt="新手教程：位置与起手牌"></td>
-</tr></table>
-
-<p align="center"><img src="docs/images/phone.webp" width="280" alt="手机上：按钮上方有一行精简建议"></p>
+<p align="center"><img src="docs/images/review.webp" width="440" alt="牌局复盘：准确率、各评级数量和关键时刻"></p>
 
 ## 三种运行方式
 
