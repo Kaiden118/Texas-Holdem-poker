@@ -3,8 +3,9 @@ import * as E from '../engine/game.js';
 import { rankOf, suitOf, SUITS, SUIT_SYMBOL, RANK_LABEL } from '../engine/cards.js';
 import { decide, STYLES, actionLabel } from '../ai/strategy.js';
 import { prepare, grade as gradeStep, handVerdict } from '../ai/review.js';
-import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal } from '../ai/llm.js';
+import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal, THINK_LIMIT_MS } from '../ai/llm.js';
 import { logLines, showdownNotes } from '../ai/describe.js';
+import { makeFx } from './fx.js';
 import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
 import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
@@ -29,8 +30,10 @@ function brainName(brain) {
   return b ? b.name : brain.slice(4);
 }
 // 现在能不能用：网页内置 Claude 要有 sample；服务器上的要已配置好
+const LIMIT_S = THINK_LIMIT_MS / 1000;
+const SLOW_STRIKES = 3; // 连续这么多次超时，这一局里就不再找它
 function brainUsable(brain) {
-  if (!brain || brain === 'rule' || S.off[brain]) return false;
+  if (!brain || brain === 'rule' || S.off[brain] || (S.slow[brain] || 0) >= SLOW_STRIKES) return false;
   if (brain === 'page-claude') return !!S.sample;
   const b = (S.brains || []).find((x) => 'srv:' + x.id === brain);
   return !!(b && b.ready);
@@ -71,7 +74,10 @@ const S = {
   raiseTo: 0,
   thinking: -1,
   llmCtrl: null,
+  thinkAt: 0, // 模型这一步开始计时的时刻
+  greeting: null, // 网页内置 Claude 开局打招呼（第一次调用会弹授权）
   off: {}, // 这一局里出过致命错误、停用的大脑
+  slow: {}, // 每个大脑连续超时的次数
   sample: null,
   brains: null, // 本地服务器上配置的模型；没有服务器时是 null
   claudeText: '',
@@ -86,12 +92,13 @@ const S = {
 
 // ---------- 工具 ----------
 const SUIT_CN = { s: '黑桃', h: '红心', d: '方块', c: '梅花' };
-function cardHtml(c, cls = '') {
-  if (c === undefined) return `<div class="card slot ${cls}"></div>`;
-  if (c === null) return `<div class="card back ${cls}" aria-label="背面朝上的牌"></div>`;
+function cardHtml(c, cls = '', style = '') {
+  const st = style ? ` style="${style}"` : '';
+  if (c === undefined) return `<div class="card slot ${cls}"${st}></div>`;
+  if (c === null) return `<div class="card back ${cls}"${st} aria-label="背面朝上的牌"></div>`;
   const s = SUITS[suitOf(c)];
   const r = RANK_LABEL[rankOf(c)];
-  return `<div class="card ${s === 'h' || s === 'd' ? 'red' : ''} ${cls}" aria-label="${SUIT_CN[s]}${r}"><span class="r">${r}</span><span class="s">${SUIT_SYMBOL[s]}</span></div>`;
+  return `<div class="card ${s === 'h' || s === 'd' ? 'red' : ''} ${cls}"${st} aria-label="${SUIT_CN[s]}${r}"><span class="r">${r}</span><span class="s">${SUIT_SYMBOL[s]}</span></div>`;
 }
 export { cardHtml };
 
@@ -133,10 +140,11 @@ function step() {
   const g = S.game;
   if (!g || S.over) return;
   if (g.stage === 'complete') return onHandComplete();
-  if (g.roundOver) return schedule(() => { E.advance(g); step(); }, 800);
+  const busy = F.busyUntil - performance.now(); // 公共牌还在翻：等它翻完再发下一张、再让机器人行动
+  if (g.roundOver) return schedule(() => { E.advance(g); step(); }, Math.max(800, busy + 300));
   const p = g.players[g.toAct];
   if (p.kind === 'human') return prepareHumanTurn();
-  schedule(() => botAct(g.toAct), 650 + Math.random() * 450);
+  schedule(() => botAct(g.toAct), Math.max(650 + Math.random() * 450, busy + 250));
 }
 
 async function botAct(seat) {
@@ -152,18 +160,30 @@ async function botAct(seat) {
     const i = S.lesson.bot[g.stage] || 0;
     if (list[i]) { res = { action: list[i], reasons: list[i].why ? [list[i].why] : [], src: 'script' }; S.lesson.bot[g.stage] = i + 1; }
   } else if (p.kind === 'llm' && brainUsable(p.brain) && !(S.settings.saveFolded && g.players[0].folded)) {
+    const ctrl = new AbortController();
     S.thinking = seat;
-    S.llmCtrl = new AbortController();
+    S.llmCtrl = ctrl;
+    S.thinkAt = 0;
     render();
-    try {
-      const r = await brainDecide(p.brain, view, { signal: S.llmCtrl.signal, tier: S.settings.tier });
-      res = { action: r.action, reasons: r.why ? [r.why] : [], src: 'llm', by: brainName(p.brain) };
-      say = r.say;
-    } catch (e) {
-      onBrainError(p.brain, e);
+    // 授权弹窗出在网页内置 Claude 的第一次调用（开局打招呼）上：等它结束再开始计时，免得用户还在看弹窗就超时
+    if (p.brain === 'page-claude' && S.greeting) await Promise.race([S.greeting, new Promise((r) => ctrl.signal.addEventListener('abort', r, { once: true }))]);
+    if (S.game === g && g.handNo === hand && g.toAct === seat && brainUsable(p.brain)) {
+      S.thinkAt = performance.now();
+      render();
+      try {
+        const r = await brainDecide(p.brain, view, { signal: ctrl.signal, tier: S.settings.tier });
+        res = { action: r.action, reasons: r.why ? [r.why] : [], src: 'llm', by: brainName(p.brain) };
+        say = r.say;
+        S.slow[p.brain] = 0;
+      } catch (e) {
+        onBrainError(p.brain, e);
+      }
     }
-    S.thinking = -1;
-    S.llmCtrl = null;
+    if (S.llmCtrl === ctrl) {
+      S.thinking = -1;
+      S.llmCtrl = null;
+      S.thinkAt = 0;
+    }
     if (S.game !== g || g.handNo !== hand || g.toAct !== seat) return;
   }
   if (!res) {
@@ -183,6 +203,11 @@ function onBrainError(brain, e) {
   const code = e && e.code ? e.code : 'upstream';
   const name = brainName(brain);
   if (code === 'cancelled') return toast(`已跳过 ${name}，这一步由规则代打`);
+  if (code === 'timeout') {
+    const n = (S.slow[brain] = (S.slow[brain] || 0) + 1);
+    if (n >= SLOW_STRIKES) return toast(`${name} 连续 ${n} 次超过 ${LIMIT_S} 秒没出牌，这一局里它的座位改由规则代打。`);
+    return toast(`${name} 超过 ${LIMIT_S} 秒没出牌，这一步由规则代打`);
+  }
   if (isFatal(code) || (brain === 'page-claude' && code === 'rate_limited')) {
     S.off[brain] = code;
     toast(`${name}：${ERROR_TEXT[code] || e.message || '暂时不可用'}。这一局里它的座位改由规则代打。`);
@@ -235,7 +260,7 @@ function defaultRaise(la) {
 
 function humanAct(action) {
   const g = S.game;
-  if (!g || g.toAct !== 0 || g.roundOver) return;
+  if (!g || g.toAct !== 0 || g.roundOver || performance.now() < F.dealEnd) return;
   const la = E.legalActions(g);
   if (action.type === 'raise') {
     let to = Math.round(Number(action.amount));
@@ -304,7 +329,7 @@ function nextHand() {
   S.says = {};
   S.claudeText = '';
   E.startHand(g);
-  step();
+  startDealt();
 }
 
 function newGame(seats = S.settings.seats) {
@@ -324,6 +349,7 @@ function newGame(seats = S.settings.seats) {
   }
   if (players.length < 2) return toast('至少要选 1 位对手');
   S.off = {};
+  S.slow = {};
   S.stats = { n: 0, score: 0 };
   S.history = [];
   S.hand = null;
@@ -337,9 +363,9 @@ function newGame(seats = S.settings.seats) {
   S.game = E.createGame({ players, sb: 10, bb: 20 });
   E.startHand(S.game, { button: Math.floor(Math.random() * players.length) });
   const cl = players.findIndex((p) => p.brain === 'page-claude');
-  if (cl > 0 && brainUsable('page-claude')) llmGreeting().then((t) => setSay(cl, t)).catch((e) => onBrainError('page-claude', e));
+  S.greeting = cl > 0 && brainUsable('page-claude') ? llmGreeting().then((t) => setSay(cl, t)).catch((e) => onBrainError('page-claude', e)) : null;
   setView('play');
-  step();
+  startDealt();
 }
 
 function startLessonHand() {
@@ -352,7 +378,7 @@ function startLessonHand() {
   S.lesson = { id: SCRIPT.lessonId, step: 0, bot: {}, msg: '', done: false };
   S.practice = false;
   setView('play');
-  step();
+  startDealt();
 }
 
 function startPractice() {
@@ -382,7 +408,7 @@ const LAYOUT = {
 };
 const SLOT_SETS = { 2: [0, 3], 3: [0, 2, 4], 4: [0, 1, 3, 5], 5: [0, 1, 2, 4, 5], 6: [0, 1, 2, 3, 4, 5] };
 const narrow = window.matchMedia('(max-width:640px)');
-narrow.addEventListener?.('change', () => render());
+narrow.addEventListener?.('change', () => { fx().clear(); render(); }); // 换了布局，正在飞的筹码位置已经不对
 
 function lastStreetAction(g, seat) {
   for (let i = g.log.length - 1; i >= 0; i--) {
@@ -395,6 +421,87 @@ function lastStreetAction(g, seat) {
 }
 
 const chipColor = (v) => (v >= 500 ? '#1b1416' : v >= 100 ? '#2e4d6b' : v >= 25 ? '#c8213a' : '#e8e0d0');
+
+// ---------- 动效：发牌、下注、收进底池、赢家收钱 ----------
+const DEAL_GAP = 85, DEAL_MS = 420, FLY_MS = 420, BOARD_GAP = 150, BOARD_MS = 1400, POP_MS = 800, BET_IN_MS = 350;
+let fxObj = null;
+const fx = () => fxObj || (fxObj = makeFx($('table'), $('fx')));
+// 每手的动效状态：已处理的记录条数、上一帧各家的下注、发牌顺序和开始时间、公共牌出现时间、文字跳动时间
+const F = { game: null, hand: -1, logN: 0, bets: [], order: [], dealAt: -1e9, dealMs: 0, boardAt: [], boardBase: null, marks: {}, busyUntil: 0, dealEnd: 0 };
+// 动画还在进行就返回 [类名, 样式]。用负的 animation-delay：中途重绘时动画从当前进度接着播，不会重播
+function live(start, dur, cls, extra = '') {
+  const el = performance.now() - (start ?? -1e9);
+  return el < dur ? [' ' + cls, `${extra}animation-delay:${Math.round(-el)}ms`] : ['', ''];
+}
+
+// 开局：先发牌，发完再开始行动（关闭动效时不等）
+function startDealt() {
+  render();
+  if (F.dealMs > 0) schedule(step, F.dealMs);
+  else step();
+}
+
+// 读出这次重绘之前新增的牌局记录，安排筹码飞行和文字跳动
+function playEvents(g, L, slots) {
+  const now = performance.now();
+  if (F.game !== g || F.hand !== g.handNo) {
+    const fresh = g.board.length === 0 && g.log.every((e) => e.t === 'blind');
+    const n = g.players.length;
+    fx().clear(); // 上一手没飞完的筹码
+    F.game = g;
+    F.hand = g.handNo;
+    F.boardAt = [];
+    F.boardBase = null;
+    F.marks = {};
+    F.logN = fresh ? 0 : g.log.length;
+    F.bets = g.players.map(() => 0);
+    F.order = [];
+    for (let k = 1; k <= n; k++) { const i = (g.button + k) % n; if (g.players[i].hole.length) F.order.push(i); }
+    const on = fresh && fx().on();
+    F.dealAt = on ? now + 150 : -1e9;
+    F.dealMs = on ? 150 + (2 * F.order.length - 1) * DEAL_GAP + DEAL_MS : 0;
+    F.dealEnd = now + F.dealMs - 30; // 比 step 的定时早一点结束，免得按钮晚一帧出现
+  }
+  const events = g.log.slice(F.logN);
+  F.logN = g.log.length;
+  const prev = F.bets;
+  F.bets = g.players.map((p) => p.bet);
+  if (!fx().on() || events.length > 8) return; // 切回牌桌时积压了很多步：直接显示结果，不补播
+  const f = fx();
+  const seatPt = (i) => f.pct(L.seat[slots[i]]);
+  const potPt = f.pt($('pot'));
+  const betPt = (i) => {
+    if (L.bet) return f.pct(L.bet[slots[i]]);
+    const a = seatPt(i);
+    return { x: a.x + (potPt.x - a.x) * 0.45, y: a.y + (potPt.y - a.y) * 0.45 };
+  };
+  let t = 0;
+  let collected = false;
+  const collect = () => {
+    if (collected) return;
+    collected = true;
+    let any = false;
+    prev.forEach((b, i) => { if (b > 0) { any = true; f.fly(betPt(i), potPt, { color: chipColor(b), n: 2 }); } });
+    if (any) { f.bump($('pot'), FLY_MS - 60); t = FLY_MS - 80; }
+  };
+  for (const e of events) {
+    if (e.t === 'blind' || (e.t === 'act' && (e.a === 'call' || e.a === 'bet' || e.a === 'raise'))) {
+      const amt = e.t === 'act' && e.a !== 'call' ? e.to : e.amount;
+      f.fly(seatPt(e.seat), betPt(e.seat), { delay: t, color: chipColor(amt), n: e.t === 'blind' ? 1 : e.allIn ? 4 : 2, fade: !L.bet });
+      F.marks['pop' + e.seat] = now + t;
+      F.marks['bet' + e.seat] = now + t + FLY_MS * 0.7;
+    } else if (e.t === 'act') {
+      F.marks['pop' + e.seat] = now + t;
+    } else if (e.t === 'street') {
+      collect();
+      F.boardBase = now + t;
+    } else if (e.t === 'win') {
+      collect();
+      f.fly(potPt, seatPt(e.seat), { delay: t + 120, color: chipColor(e.amount), n: 4, dur: 520 });
+      F.marks['pop' + e.seat] = now + t + 120 + 520;
+    }
+  }
+}
 
 function renderTable() {
   const g = S.game;
@@ -411,18 +518,28 @@ function renderTable() {
   const done = g.stage === 'complete';
   const won = (done && g.results && g.results.won) || {};
   const showdown = done && g.results && g.results.showdown;
+  playEvents(g, L, slots);
+  const dealing = performance.now() - F.dealAt < (2 * F.order.length) * DEAL_GAP + DEAL_MS;
+  const deck = dealing ? fx().pt($('pot')) : null;
   let html = '';
   g.players.forEach((p, i) => {
     const slot = slots[i];
     const [x, y] = L.seat[slot];
     const me = i === 0;
     const turn = !done && g.toAct === i && !g.roundOver;
-    const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
+    const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', x < 30 && 'sl', x > 70 && 'sr', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
     let cards = '';
     if (!p.out && p.hole.length) {
       const visible = me || (done && p.shown);
       const best = showdown && p.shown && p.best5 ? new Set(p.best5) : null;
-      cards = p.hole.map((c) => cardHtml(visible ? c : null, (me ? '' : 'sm') + (best ? (best.has(c) ? ' best' : ' dim') : ''))).join('');
+      const j = F.order.indexOf(i);
+      const sp = deck && j >= 0 ? fx().pct([x, y]) : null;
+      cards = p.hole
+        .map((c, ci) => {
+          const [dc, ds] = sp ? live(F.dealAt + (ci * F.order.length + j) * DEAL_GAP, DEAL_MS, 'dealt', `--dx:${Math.round(deck.x - sp.x)}px;--dy:${Math.round(deck.y - sp.y + 34)}px;`) : ['', ''];
+          return cardHtml(visible ? c : null, (me ? '' : 'sm') + (best ? (best.has(c) ? ' best' : ' dim') : '') + dc, ds);
+        })
+        .join('');
     }
     let status = '';
     let scls = '';
@@ -435,6 +552,8 @@ function renderTable() {
     else if (p.allIn) status = '全下';
     else status = lastStreetAction(g, i) || '';
     const hand = done && won[i] && p.shown && p.handName ? p.handName : '';
+    const pop = live(F.marks['pop' + i], POP_MS, 'pop');
+    const betIn = live(F.marks['bet' + i], BET_IN_MS, 'in');
     const side = x > 70 ? ' r' : x < 30 ? ' l' : '';
     const say = S.says[i] && S.says[i].until > Date.now() ? `<div class="say${side}">“${esc(S.says[i].text)}”</div>` : '';
     html += `<div class="${cls}" style="left:${x}%;top:${y}%">
@@ -442,10 +561,10 @@ function renderTable() {
       <div class="plate"><div class="avatar">${avatarOf(p)}</div>
         <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
       ${me ? '' : `<div class="tag">${esc(styleName(p))}</div>`}
-      <div class="status ${scls}">${esc(status)}${hand ? `<span class="hn">${esc(hand)}</span>` : ''}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
+      <div class="status ${scls}${pop[0]}"${pop[1] ? ` style="${pop[1]}"` : ''}>${esc(status)}${hand ? `<span class="hn">${esc(hand)}</span>` : ''}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet${betIn[0]}"${betIn[1] ? ` style="${betIn[1]}"` : ''}><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
     if (L.bet && p.bet > 0) {
       const [bx, by] = L.bet[slot];
-      html += `<div class="bet" style="left:${bx}%;top:${by}%"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>`;
+      html += `<div class="bet${betIn[0]}" style="left:${bx}%;top:${by}%;${betIn[1]}"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>`;
     }
   });
   const [dx, dy] = L.dealer[slots[g.button]];
@@ -453,11 +572,21 @@ function renderTable() {
   seatsEl.innerHTML = html;
 
   const bestBoard = showdown ? new Set(Object.keys(won).flatMap((s) => g.players[s].best5 || [])) : null;
-  const prevCount = $('board').children.length && $('board').dataset.n ? +$('board').dataset.n : 0;
+  let nNew = 0;
+  for (let k = 0; k < g.board.length; k++) {
+    if (F.boardAt[k] == null) {
+      F.boardAt[k] = fx().on() ? (F.boardBase ?? performance.now()) + 60 + nNew++ * BOARD_GAP : -1e9;
+      F.busyUntil = Math.max(F.busyUntil, F.boardAt[k] + 520);
+    }
+  }
+  F.boardBase = null;
   $('board').innerHTML = [0, 1, 2, 3, 4]
-    .map((k) => (k < g.board.length ? cardHtml(g.board[k], 'lg' + (k >= prevCount ? ' deal' : '') + (bestBoard ? (bestBoard.has(g.board[k]) ? ' best' : ' dim') : '')) : cardHtml(undefined, 'lg')))
+    .map((k) => {
+      if (k >= g.board.length) return cardHtml(undefined, 'lg');
+      const [dc, ds] = live(F.boardAt[k], BOARD_MS, 'deal');
+      return cardHtml(g.board[k], 'lg' + dc + (bestBoard ? (bestBoard.has(g.board[k]) ? ' best' : ' dim') : ''), ds);
+    })
     .join('');
-  $('board').dataset.n = g.board.length;
   const pot = E.totalPot(g) - g.players.reduce((a, p) => a + p.bet, 0);
   $('pot').textContent = done ? '' : `底池 ${fmt(E.totalPot(g))}${pot !== E.totalPot(g) && pot > 0 ? `（已收 ${fmt(pot)}）` : ''}`;
   let msg = '';
@@ -501,9 +630,12 @@ function renderActions() {
     return;
   }
   const p = g.players[g.toAct];
-  if (g.roundOver || !p || p.kind !== 'human') {
-    const who = g.roundOver ? '发牌中…' : `等待 ${p.name} 行动…`;
-    el.innerHTML = `<div class="note">${esc(who)}</div>${S.thinking >= 0 ? `<button class="btn ghost" id="a-skip">跳过 ${esc(g.players[S.thinking].name)}，改用规则</button>` : ''}`;
+  const dealing = performance.now() < F.dealEnd; // 底牌还在发：先不给按钮，发完再按这一步准备好加注额
+  if (dealing || g.roundOver || !p || p.kind !== 'human') {
+    const who = dealing || g.roundOver ? '发牌中…' : `等待 ${p.name} 行动…`;
+    // 模型思考的倒计时条：和动画一样用负的 animation-delay，重画时从当前进度接着走
+    const limit = S.thinking >= 0 && S.thinkAt ? `<span class="limit">最多等 ${LIMIT_S} 秒，到时这一步由规则代打<span class="tbar"><i style="animation-duration:${THINK_LIMIT_MS}ms;animation-delay:-${Math.round(performance.now() - S.thinkAt)}ms"></i></span></span>` : '';
+    el.innerHTML = `<div class="note">${esc(who)}${limit}</div>${S.thinking >= 0 ? `<button class="btn ghost" id="a-skip">跳过 ${esc(g.players[S.thinking].name)}，改用规则</button>` : ''}`;
     return;
   }
   const la = E.legalActions(g);
@@ -685,10 +817,10 @@ function renderOverlay() {
     <div class="fields">
       <label class="field">起始筹码<select id="set-chips">${[[1000, '50 个大盲（1,000）'], [2000, '100 个大盲（2,000）'], [4000, '200 个大盲（4,000）']].map(([v, t]) => `<option value="${v}" ${S.settings.chips === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <label class="field">助手<select id="set-assist">${[['auto', '自动显示建议'], ['ask', '点一下再看'], ['off', '关闭']].map(([v, t]) => `<option value="${v}" ${S.settings.assist === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-      ${seats.some((x) => x.style && x.brain === 'page-claude') ? `<label class="field">网页内置 Claude 出牌<select id="set-tier"><option value="quick" ${S.settings.tier === 'quick' ? 'selected' : ''}>快（几秒）</option><option value="default" ${S.settings.tier === 'default' ? 'selected' : ''}>深思（可能半分钟以上）</option></select></label>` : ''}
+      ${seats.some((x) => x.style && x.brain === 'page-claude') ? `<label class="field">网页内置 Claude 出牌<select id="set-tier"><option value="quick" ${S.settings.tier === 'quick' ? 'selected' : ''}>快（几秒）</option><option value="default" ${S.settings.tier === 'default' ? 'selected' : ''}>深思（慢一些，超过 ${LIMIT_S} 秒就由规则代打）</option></select></label>` : ''}
     </div>
     ${anyModel ? `<label class="switch"><input type="checkbox" id="set-save" ${S.settings.saveFolded ? 'checked' : ''}> 我弃牌后，模型座位改由规则代打（省调用次数）</label>
-      <p class="muted">模型座位每轮到它就调用一次：网页内置 Claude 用的是你自己的 Claude 用量，服务器上的模型用的是你配置的 API key。出错不会自动重试，这一步直接由规则代打；思考时可以点"跳过"。</p>` : ''}
+      <p class="muted">模型座位每轮到它就调用一次：网页内置 Claude 用的是你自己的 Claude 用量，服务器上的模型用的是你配置的 API key。每一步最多等 ${LIMIT_S} 秒，超时或出错都不重试，这一步直接由规则代打；连续 ${SLOW_STRIKES} 次超时，这一局里改由规则代打。思考时可以点"跳过"。</p>` : ''}
     <div class="big-start"><button class="btn primary" id="set-start">开始对局</button>${S.game ? '<button class="btn ghost" id="set-cancel">取消</button>' : ''}</div></div>`;
 }
 

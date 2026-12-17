@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServer } from '../server/server.mjs';
-import { extractJson } from '../server/providers.mjs';
+import { extractJson, decide, DECIDE_TIMEOUT_MS } from '../server/providers.mjs';
 
 // 一个假的"上游"：同时扮演 OpenAI 兼容、Responses、Anthropic 和外部扑克 AI
 function mockUpstream() {
@@ -116,6 +116,26 @@ test('静态文件只公开网页，不公开服务器配置', async () => {
     assert.equal((await fetch(t.base + '/js/../server/server.mjs')).status, 404);
     assert.equal((await fetch(t.base + '/%2e%2e/%2e%2e/etc/passwd')).status, 404);
   } finally { t.close(); }
+});
+
+test('超时：大模型出一步牌等 15 秒，外部扑克 AI 按自己的设置（默认 30 秒）', async () => {
+  assert.equal(DECIDE_TIMEOUT_MS, 15000);
+  const waits = [];
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => { waits.push(ms); return real(fn, ms, ...a); };
+  const reply = (o) => async () => new Response(JSON.stringify(o), { status: 200 });
+  try {
+    const model = { id: 'm', type: 'openai', baseUrl: 'http://x/v1', model: 'm' };
+    await decide(model, { prompt: 'p' }, { fetchImpl: reply({ choices: [{ message: { content: '{"action":"check"}' } }] }), env: {} });
+    await decide({ id: 'b', type: 'http', url: 'http://x/act' }, {}, { fetchImpl: reply({ action: 'check' }) });
+    await decide({ id: 'b2', type: 'http', url: 'http://x/act', timeoutMs: 60000 }, {}, { fetchImpl: reply({ action: 'check' }) });
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  assert.deepEqual(waits, [15000, 30000, 60000]);
+  // 真的到点会报 timeout
+  const hang = (url, { signal }) => new Promise((_, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+  await assert.rejects(decide({ id: 'm', type: 'openai', baseUrl: 'http://x/v1', model: 'm' }, { prompt: 'p' }, { fetchImpl: hang, env: {}, timeoutMs: 30 }), (e) => e.code === 'timeout');
 });
 
 test('extractJson 容错', () => {

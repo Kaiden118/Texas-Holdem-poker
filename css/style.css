@@ -82,12 +82,34 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .card.lg .r,.card.lg .s{font-size:26px}
 .card.dim{filter:brightness(.55)}
 .card.best{transform:translateY(-6px);box-shadow:0 0 0 3px var(--good),0 6px 14px #0008}
-@media(prefers-reduced-motion:no-preference){.card{transition:transform .2s}.card.deal{animation:deal .3s ease-out}@keyframes deal{from{transform:translateY(-14px);opacity:0}}}
+/* 动效：发底牌从桌子中间飞出、公共牌翻开并亮一下、下注额落定、状态文字跳一下；筹码在 .fx 层里飞 */
+.fx{position:absolute;inset:0;pointer-events:none;z-index:4;overflow:hidden}
+.fx .chip{position:absolute;box-shadow:0 3px 8px #000a}
+@media(prefers-reduced-motion:no-preference){
+  .card{transition:transform .2s}
+  .tbar i{animation-name:tbar;animation-timing-function:linear;animation-fill-mode:both} /* 时长由页面按限时写在行内 */
+  @keyframes tbar{to{transform:scaleX(0)}}
+  .card.dealt{animation:dealt .42s cubic-bezier(.2,.8,.3,1) backwards}
+  @keyframes dealt{from{transform:translate(var(--dx),var(--dy)) rotate(-30deg) scale(.6);opacity:0}15%{opacity:1}}
+  .card.deal{animation:flip .52s cubic-bezier(.2,.8,.3,1) backwards,glow 1.4s ease-out backwards}
+  @keyframes flip{from{transform:translateY(-40px) rotateY(90deg) scale(.8);opacity:0}35%{opacity:1}}
+  @keyframes glow{from{box-shadow:0 0 0 3px var(--accent),0 0 26px var(--accent)}}
+  .status.pop{animation:pop .8s ease-out backwards}
+  .seat.sl .status{transform-origin:left center}.seat.sr .status{transform-origin:right center} /* 靠边的座位往里放大，不撑出屏幕 */
+  @keyframes pop{from{transform:scale(1.6);color:#fff;text-shadow:0 0 12px var(--accent)}30%{transform:scale(1.25)}}
+  .bet.in{animation:betin .35s ease-out backwards}
+  @keyframes betin{from{opacity:0;transform:translate(-50%,-50%) scale(.5)}}
+  .seat-bet.in{animation:seatbetin .35s ease-out backwards}
+  @keyframes seatbetin{from{opacity:0;transform:scale(.5)}}
+}
 
 /* 操作区 */
 .actions{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;min-height:72px}
 .actions .note{flex:1 1 200px;color:var(--muted)}
 .actions .note .why{display:block;margin-top:4px;color:var(--ivory)}
+.actions .note .limit{display:block;margin-top:4px;font-size:13px}
+.tbar{display:block;height:4px;max-width:240px;margin-top:6px;border-radius:2px;background:#ffffff1f;overflow:hidden}
+.tbar i{display:block;height:100%;background:var(--accent);transform-origin:left center}
 .btn{min-height:48px;padding:0 20px;border-radius:12px;border:0;font-weight:700;font-size:17px;background:#3a2a30;color:var(--ivory)}
 .btn:disabled{opacity:.4;cursor:not-allowed}
 .btn.fold{background:#4a2a30}

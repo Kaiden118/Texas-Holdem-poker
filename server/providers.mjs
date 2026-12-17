@@ -116,12 +116,15 @@ function cleanDecision(v) {
   };
 }
 
+// 大模型出一步牌最多等多久，和网页里的限时（js/ai/llm.js 的 THINK_LIMIT_MS）一致：网页到点已经改由规则代打，服务器也就不必再等
+export const DECIDE_TIMEOUT_MS = 15000;
+
 // 做一个决定。prompt 给大模型；view/legal 给外部扑克 AI。
 export async function decide(brain, { prompt, view, legal }, opts = {}) {
   if (brain.type === 'http') {
     const j = await post(brain.url, brain.headers || {}, { protocol: 'holdem-practice/1', view, legal }, { timeoutMs: brain.timeoutMs || 30000, ...opts });
     return cleanDecision(j);
   }
-  const text = await complete(brain, prompt, opts);
+  const text = await complete(brain, prompt, { timeoutMs: DECIDE_TIMEOUT_MS, ...opts });
   return cleanDecision(extractJson(text));
 }

@@ -129,8 +129,30 @@ function clean(v) {
   };
 }
 
+// 大模型每一步最多想这么久，到点就放弃，这一步由规则代打（外部扑克 AI 不限，用 brains.json 里的 timeoutMs）
+export const THINK_LIMIT_MS = 15000;
+
+// 给一次调用限时：到点（timeout）或被跳过（cancelled）就立刻放弃，不等底层调用自己结束，并让它停下
+export function timeLimit(run, { signal, ms = THINK_LIMIT_MS } = {}) {
+  const ctrl = new AbortController();
+  return new Promise((resolve, reject) => {
+    let timer = 0;
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
+    const stop = (code) => { done(); reject({ code }); ctrl.abort(); };
+    const onAbort = () => stop('cancelled');
+    if (signal?.aborted) return stop('cancelled');
+    timer = setTimeout(() => stop('timeout'), ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve().then(() => run(ctrl.signal)).then(resolve, reject).finally(done);
+  });
+}
+
 // brain: 'page-claude' 或 'srv:<id>'。返回 { action, say, why }；失败时抛出 { code }
-export async function brainDecide(brain, view, { signal, tier = 'quick' } = {}) {
+export function brainDecide(brain, view, { signal, tier = 'quick', ms } = {}) {
+  return timeLimit((sig) => decideOnce(brain, view, sig, tier), { signal, ms });
+}
+
+async function decideOnce(brain, view, signal, tier) {
   if (brain === 'page-claude') {
     const sample = await getSample();
     if (!sample) throw { code: 'unavailable' };
