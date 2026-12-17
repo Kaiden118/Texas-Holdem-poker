@@ -434,7 +434,7 @@ function renderTable() {
     else if (p.folded) status = '弃牌';
     else if (p.allIn) status = '全下';
     else status = lastStreetAction(g, i) || '';
-    if (done && won[i] && p.shown && p.handName) status += '·' + p.handName;
+    const hand = done && won[i] && p.shown && p.handName ? p.handName : '';
     const side = x > 70 ? ' r' : x < 30 ? ' l' : '';
     const say = S.says[i] && S.says[i].until > Date.now() ? `<div class="say${side}">“${esc(S.says[i].text)}”</div>` : '';
     html += `<div class="${cls}" style="left:${x}%;top:${y}%">
@@ -442,7 +442,7 @@ function renderTable() {
       <div class="plate"><div class="avatar">${avatarOf(p)}</div>
         <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
       ${me ? '' : `<div class="tag">${esc(styleName(p))}</div>`}
-      <div class="status ${scls}">${esc(status)}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
+      <div class="status ${scls}">${esc(status)}${hand ? `<span class="hn">${esc(hand)}</span>` : ''}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
     if (L.bet && p.bet > 0) {
       const [bx, by] = L.bet[slot];
       html += `<div class="bet" style="left:${bx}%;top:${by}%"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>`;
