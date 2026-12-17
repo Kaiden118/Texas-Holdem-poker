@@ -41,6 +41,8 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .seat .hole{display:flex;gap:3px;margin-bottom:-14px;z-index:1;min-height:20px}
 .plate{display:flex;align-items:center;gap:8px;background:#140d10e6;border:2px solid var(--line);border-radius:40px;padding:4px 12px 4px 4px;width:100%;position:relative;z-index:2}
 .seat.turn .plate{border-color:var(--accent);box-shadow:0 0 0 4px #34c6b840,0 0 18px #34c6b880}
+/* 轮到谁：整个座位（牌、名牌、状态）围一个发光的框 */
+.seat.turn::before{content:'';position:absolute;inset:-10px -4px -6px;border:2px solid var(--accent);border-radius:18px;background:#34c6b814;box-shadow:0 0 16px #34c6b866;pointer-events:none;z-index:-1}
 .seat.folded{opacity:.45}
 .seat.out{opacity:.25}
 .seat.winner .plate{border-color:var(--good);box-shadow:0 0 18px #7fd39a80}
@@ -76,6 +78,7 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .card.red{color:var(--red)}
 .card.back{background:repeating-linear-gradient(45deg,#1a8a80 0 5px,#0f6f67 5px 10px);border:3px solid #f4ede1}
 .card.slot{background:#00000026;box-shadow:inset 0 0 0 2px #ffffff1f}
+.card.slot>.card{position:absolute;inset:0}
 .card.sm{width:34px;height:48px}
 .card.sm .r,.card.sm .s{font-size:16px}
 .card.lg{width:58px;height:82px}
@@ -89,10 +92,31 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
   .card{transition:transform .2s}
   .tbar i{animation-name:tbar;animation-timing-function:linear;animation-fill-mode:both} /* 时长由页面按限时写在行内 */
   @keyframes tbar{to{transform:scaleX(0)}}
-  .card.dealt{animation:dealt .42s cubic-bezier(.2,.8,.3,1) backwards}
-  @keyframes dealt{from{transform:translate(var(--dx),var(--dy)) rotate(-30deg) scale(.6);opacity:0}15%{opacity:1}}
-  .card.deal{animation:flip .52s cubic-bezier(.2,.8,.3,1) backwards,glow 1.4s ease-out backwards}
-  @keyframes flip{from{transform:translateY(-40px) rotateY(90deg) scale(.8);opacity:0}35%{opacity:1}}
+  .seat.turn::before{animation:turnpulse 1.6s ease-in-out infinite;animation-delay:var(--tp,0ms)}
+  @keyframes turnpulse{50%{border-color:#8af0e6;box-shadow:0 0 28px #34c6b8b0}}
+  /* 翻牌：前半段盖一层牌背，转到侧面（90 度）时去掉，露出牌面。时刻由页面写在 --d、--dd、--fd 里 */
+  .card.deal::after,.card.flipin::after{content:'';position:absolute;inset:0;box-sizing:border-box;border-radius:inherit;background:repeating-linear-gradient(45deg,#1a8a80 0 5px,#0f6f67 5px 10px);border:3px solid #f4ede1;opacity:0;pointer-events:none}
+  /* 底牌从桌子中间飞到座位；translate/rotate/scale 单独写，才能和翻面的 transform 叠在一起 */
+  .card.dealt{animation:dealt .42s cubic-bezier(.2,.8,.3,1) backwards;animation-delay:var(--dd)}
+  @keyframes dealt{from{translate:var(--dx) var(--dy);rotate:-30deg;scale:.6;opacity:0}15%{opacity:1}}
+  .card.flipin{animation:flipin .45s backwards;animation-delay:var(--fd)}
+  .card.dealt.flipin{animation:dealt .42s cubic-bezier(.2,.8,.3,1) backwards,flipin .45s backwards;animation-delay:var(--dd),var(--fd)}
+  .card.flipin::after{animation:backhalf .45s linear backwards;animation-delay:var(--fd)}
+  @keyframes flipin{
+    0%{transform:translateY(0) perspective(400px) rotateY(180deg);animation-timing-function:ease-in}
+    50%{transform:translateY(-6px) perspective(400px) rotateY(90deg);animation-timing-function:ease-out}
+    100%{transform:translateY(0) perspective(400px) rotateY(0deg)}}
+  @keyframes backhalf{0%,49.9%{opacity:1}50.1%,100%{opacity:0}}
+  /* 公共牌：背面朝上从底池滑到位（0.4 秒），再翻开（0.45 秒），然后亮一下 */
+  .card.deal{animation:boardin .85s backwards,glow 1.2s ease-out;animation-delay:var(--d),calc(var(--d) + .85s)}
+  .card.deal::after{animation:boardback .85s linear backwards;animation-delay:var(--d)}
+  @keyframes boardin{
+    0%{transform:translate(var(--fx),var(--fy)) perspective(500px) rotateY(180deg) scale(.7);opacity:0;animation-timing-function:cubic-bezier(.2,.7,.3,1)}
+    8%{opacity:1}
+    47%{transform:translate(0,0) perspective(500px) rotateY(180deg) scale(1);animation-timing-function:ease-in}
+    73.5%{transform:translate(0,-8px) perspective(500px) rotateY(90deg) scale(1.08);animation-timing-function:ease-out}
+    100%{transform:translate(0,0) perspective(500px) rotateY(0deg) scale(1)}}
+  @keyframes boardback{0%,73.4%{opacity:1}73.6%,100%{opacity:0}}
   @keyframes glow{from{box-shadow:0 0 0 3px var(--accent),0 0 26px var(--accent)}}
   .status.pop{animation:pop .8s ease-out backwards}
   .seat.sl .status{transform-origin:left center}.seat.sr .status{transform-origin:right center} /* 靠边的座位往里放大，不撑出屏幕 */
@@ -223,7 +247,7 @@ details.notes .n{border-top:1px solid var(--line);padding:6px 0}
   .card.lg .r,.card.lg .s{font-size:19px}
   .center{width:70%;transform:translate(-50%,-50%)}
   .table-msg{font-size:13px}
-  .table{margin-top:36px}
+  .table{margin-top:36px;margin-bottom:40px} /* 你座位下面有下注额时，轮到你的框不压到操作区 */
   .board{gap:4px}
   .brand{font-size:19px}
   .tabs button{padding:0 12px}

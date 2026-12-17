@@ -140,11 +140,11 @@ function step() {
   const g = S.game;
   if (!g || S.over) return;
   if (g.stage === 'complete') return onHandComplete();
-  const busy = F.busyUntil - performance.now(); // 公共牌还在翻：等它翻完再发下一张、再让机器人行动
+  const busy = Math.max(0, until() - performance.now()); // 牌还在发、在翻：等翻开了再发下一张、再行动
   if (g.roundOver) return schedule(() => { E.advance(g); step(); }, Math.max(800, busy + 300));
   const p = g.players[g.toAct];
-  if (p.kind === 'human') return prepareHumanTurn();
-  schedule(() => botAct(g.toAct), Math.max(650 + Math.random() * 450, busy + 250));
+  if (p.kind === 'human') return busy > 0 ? schedule(prepareHumanTurn, busy + 30) : prepareHumanTurn();
+  schedule(() => botAct(g.toAct), busy + 800 + Math.random() * 700); // 机器人想 0.8 到 1.5 秒，“轮到谁”的框看得清
 }
 
 async function botAct(seat) {
@@ -260,7 +260,7 @@ function defaultRaise(la) {
 
 function humanAct(action) {
   const g = S.game;
-  if (!g || g.toAct !== 0 || g.roundOver || performance.now() < F.dealEnd) return;
+  if (!g || g.toAct !== 0 || g.roundOver || performance.now() < until()) return;
   const la = E.legalActions(g);
   if (action.type === 'raise') {
     let to = Math.round(Number(action.amount));
@@ -423,11 +423,16 @@ function lastStreetAction(g, seat) {
 const chipColor = (v) => (v >= 500 ? '#1b1416' : v >= 100 ? '#2e4d6b' : v >= 25 ? '#c8213a' : '#e8e0d0');
 
 // ---------- 动效：发牌、下注、收进底池、赢家收钱 ----------
-const DEAL_GAP = 85, DEAL_MS = 420, FLY_MS = 420, BOARD_GAP = 150, BOARD_MS = 1400, POP_MS = 800, BET_IN_MS = 350;
+const DEAL_GAP = 85, DEAL_MS = 420, FLIP_MS = 450, FLY_MS = 420, POP_MS = 800, BET_IN_MS = 350;
+// 公共牌：从桌子中间背面朝上滑到位（BOARD_SLIDE），再翻开（FLIP_MS）；几张之间隔 BOARD_GAP；翻开后亮一下（GLOW_MS）
+const BOARD_SLIDE = 400, BOARD_MS = BOARD_SLIDE + FLIP_MS, BOARD_GAP = 250, GLOW_MS = 1200;
+const until = () => Math.max(F.dealEnd, F.busyUntil); // 牌还没发完、没翻开之前，谁都不行动
+// 动画开始的时刻换成 CSS 变量里的 animation-delay：还没开始是正数，已经开始是负数（重绘时接着播）
+const at = (name, start) => `${name}:${Math.round(start - performance.now())}ms;`;
 let fxObj = null;
 const fx = () => fxObj || (fxObj = makeFx($('table'), $('fx')));
 // 每手的动效状态：已处理的记录条数、上一帧各家的下注、发牌顺序和开始时间、公共牌出现时间、文字跳动时间
-const F = { game: null, hand: -1, logN: 0, bets: [], order: [], dealAt: -1e9, dealMs: 0, boardAt: [], boardBase: null, marks: {}, busyUntil: 0, dealEnd: 0 };
+const F = { game: null, hand: -1, logN: 0, bets: [], order: [], dealAt: -1e9, dealMs: 0, peekAt: null, showAt: null, boardAt: [], boardBase: null, marks: {}, busyUntil: 0, dealEnd: 0, wake: 0 };
 // 动画还在进行就返回 [类名, 样式]。用负的 animation-delay：中途重绘时动画从当前进度接着播，不会重播
 function live(start, dur, cls, extra = '') {
   const el = performance.now() - (start ?? -1e9);
@@ -450,7 +455,7 @@ function playEvents(g, L, slots) {
     fx().clear(); // 上一手没飞完的筹码
     F.game = g;
     F.hand = g.handNo;
-    F.boardAt = [];
+    F.boardAt = fresh ? [] : g.board.map(() => -1e9); // 中途接上的一手（比如重新打开页面）：已经在桌上的公共牌不再重发一遍
     F.boardBase = null;
     F.marks = {};
     F.logN = fresh ? 0 : g.log.length;
@@ -460,6 +465,12 @@ function playEvents(g, L, slots) {
     const on = fresh && fx().on();
     F.dealAt = on ? now + 150 : -1e9;
     F.dealMs = on ? 150 + (2 * F.order.length - 1) * DEAL_GAP + DEAL_MS : 0;
+    // 你的两张牌背面朝上发到面前，第二张到了就翻开看
+    const j0 = F.order.indexOf(0);
+    F.peekAt = on && j0 >= 0 ? now + 150 + (F.order.length + j0) * DEAL_GAP + DEAL_MS + 60 : null;
+    if (F.peekAt != null) F.dealMs = Math.max(F.dealMs, F.peekAt + 80 + FLIP_MS - now);
+    F.showAt = null;
+    F.busyUntil = 0;
     F.dealEnd = now + F.dealMs - 30; // 比 step 的定时早一点结束，免得按钮晚一帧出现
   }
   const events = g.log.slice(F.logN);
@@ -497,6 +508,8 @@ function playEvents(g, L, slots) {
       F.boardBase = now + t;
     } else if (e.t === 'win') {
       collect();
+      // 摊牌：先把要亮的牌翻开，再把底池推给赢家
+      if (e.showdown && F.showAt == null) { F.showAt = now + t; t += FLIP_MS + 300; }
       f.fly(potPt, seatPt(e.seat), { delay: t + 120, color: chipColor(e.amount), n: 4, dur: 520 });
       F.marks['pop' + e.seat] = now + t + 120 + 520;
     }
@@ -519,14 +532,28 @@ function renderTable() {
   const won = (done && g.results && g.results.won) || {};
   const showdown = done && g.results && g.results.showdown;
   playEvents(g, L, slots);
-  const dealing = performance.now() - F.dealAt < (2 * F.order.length) * DEAL_GAP + DEAL_MS;
+  const now = performance.now();
+  const dealing = now - F.dealAt < (2 * F.order.length) * DEAL_GAP + DEAL_MS;
   const deck = dealing ? fx().pt($('pot')) : null;
+  // 新出现的公共牌排好发出时刻（要在算“等多久”之前）
+  let nNew = 0;
+  for (let k = 0; k < g.board.length; k++) {
+    if (F.boardAt[k] == null) {
+      F.boardAt[k] = fx().on() ? (F.boardBase ?? now) + 150 + nNew++ * BOARD_GAP : -1e9;
+      F.busyUntil = Math.max(F.busyUntil, F.boardAt[k] + BOARD_MS);
+    }
+  }
+  F.boardBase = null;
+  // 牌还在发、在翻：先不亮“轮到谁”的框，发完再重画一次把框亮出来
+  const wait = done ? 0 : until() - now;
+  clearTimeout(F.wake);
+  if (wait > 0) F.wake = setTimeout(render, wait + 20);
   let html = '';
   g.players.forEach((p, i) => {
     const slot = slots[i];
     const [x, y] = L.seat[slot];
     const me = i === 0;
-    const turn = !done && g.toAct === i && !g.roundOver;
+    const turn = !done && g.toAct === i && !g.roundOver && wait <= 0;
     const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', x < 30 && 'sl', x > 70 && 'sr', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
     let cards = '';
     if (!p.out && p.hole.length) {
@@ -534,10 +561,16 @@ function renderTable() {
       const best = showdown && p.shown && p.best5 ? new Set(p.best5) : null;
       const j = F.order.indexOf(i);
       const sp = deck && j >= 0 ? fx().pct([x, y]) : null;
+      // 翻开的时刻：你自己的牌是发完看牌时，别人的牌是摊牌时
+      const flipAt = me ? F.peekAt : done && p.shown ? F.showAt : null;
       cards = p.hole
         .map((c, ci) => {
-          const [dc, ds] = sp ? live(F.dealAt + (ci * F.order.length + j) * DEAL_GAP, DEAL_MS, 'dealt', `--dx:${Math.round(deck.x - sp.x)}px;--dy:${Math.round(deck.y - sp.y + 34)}px;`) : ['', ''];
-          return cardHtml(visible ? c : null, (me ? '' : 'sm') + (best ? (best.has(c) ? ' best' : ' dim') : '') + dc, ds);
+          let cls = '', st = '';
+          const t0 = F.dealAt + (ci * F.order.length + j) * DEAL_GAP;
+          if (sp && now - t0 < DEAL_MS) { cls += ' dealt'; st += `--dx:${Math.round(deck.x - sp.x)}px;--dy:${Math.round(deck.y - sp.y + 34)}px;` + at('--dd', t0); }
+          const ft = flipAt == null ? null : flipAt + ci * 80;
+          if (visible && ft != null && now - ft < FLIP_MS) { cls += ' flipin'; st += at('--fd', ft); }
+          return cardHtml(visible ? c : null, (me ? '' : 'sm') + (best ? (best.has(c) ? ' best' : ' dim') : '') + cls, st);
         })
         .join('');
     }
@@ -556,7 +589,7 @@ function renderTable() {
     const betIn = live(F.marks['bet' + i], BET_IN_MS, 'in');
     const side = x > 70 ? ' r' : x < 30 ? ' l' : '';
     const say = S.says[i] && S.says[i].until > Date.now() ? `<div class="say${side}">“${esc(S.says[i].text)}”</div>` : '';
-    html += `<div class="${cls}" style="left:${x}%;top:${y}%">
+    html += `<div class="${cls}" style="left:${x}%;top:${y}%${turn ? ';--tp:' + Math.round(-(now % 1600)) + 'ms' : ''}">
       ${say}<div class="hole">${cards}</div>
       <div class="plate"><div class="avatar">${avatarOf(p)}</div>
         <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
@@ -572,19 +605,22 @@ function renderTable() {
   seatsEl.innerHTML = html;
 
   const bestBoard = showdown ? new Set(Object.keys(won).flatMap((s) => g.players[s].best5 || [])) : null;
-  let nNew = 0;
-  for (let k = 0; k < g.board.length; k++) {
-    if (F.boardAt[k] == null) {
-      F.boardAt[k] = fx().on() ? (F.boardBase ?? performance.now()) + 60 + nNew++ * BOARD_GAP : -1e9;
-      F.busyUntil = Math.max(F.busyUntil, F.boardAt[k] + 520);
-    }
-  }
-  F.boardBase = null;
-  $('board').innerHTML = [0, 1, 2, 3, 4]
+  // 牌从底池那里（桌子中间）发出：量出每个空位离那里多远
+  const boardEl = $('board');
+  const fromPot = (k) => {
+    const tr = $('table').getBoundingClientRect(), br = boardEl.getBoundingClientRect();
+    const w = boardEl.children[0]?.offsetWidth || 58;
+    const gap = (br.width - 5 * w) / 4;
+    const pot = fx().pt($('pot'));
+    return `--fx:${Math.round(pot.x - (br.left - tr.left + k * (w + gap) + w / 2))}px;--fy:${Math.round(pot.y - (br.top - tr.top + br.height / 2))}px;`;
+  };
+  boardEl.innerHTML = [0, 1, 2, 3, 4]
     .map((k) => {
       if (k >= g.board.length) return cardHtml(undefined, 'lg');
-      const [dc, ds] = live(F.boardAt[k], BOARD_MS, 'deal');
-      return cardHtml(g.board[k], 'lg' + dc + (bestBoard ? (bestBoard.has(g.board[k]) ? ' best' : ' dim') : ''), ds);
+      const anim = now - F.boardAt[k] < BOARD_MS + GLOW_MS;
+      const card = cardHtml(g.board[k], 'lg' + (anim ? ' deal' : '') + (bestBoard ? (bestBoard.has(g.board[k]) ? ' best' : ' dim') : ''), anim ? fromPot(k) + at('--d', F.boardAt[k]) : '');
+      // 发牌途中牌放在空位框里：牌还没到，空位照样看得见
+      return anim ? `<div class="card slot lg">${card}</div>` : card;
     })
     .join('');
   const pot = E.totalPot(g) - g.players.reduce((a, p) => a + p.bet, 0);
@@ -630,7 +666,7 @@ function renderActions() {
     return;
   }
   const p = g.players[g.toAct];
-  const dealing = performance.now() < F.dealEnd; // 底牌还在发：先不给按钮，发完再按这一步准备好加注额
+  const dealing = performance.now() < until(); // 牌还在发或在翻：先不给按钮，翻开了再按这一步准备好加注额
   if (dealing || g.roundOver || !p || p.kind !== 'human') {
     const who = dealing || g.roundOver ? '发牌中…' : `等待 ${p.name} 行动…`;
     // 模型思考的倒计时条：和动画一样用负的 animation-delay，重画时从当前进度接着走
