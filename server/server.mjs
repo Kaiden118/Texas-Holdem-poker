@@ -1,4 +1,4 @@
-// 本地服务器：提供网页 + 代为调用各家模型。只依赖 Node 18+ 自带的模块。
+// 本地服务器：提供网页 + 代为调用各家模型 + 存战绩。只依赖 Node 自带的模块（战绩用 Node 22.13+ 自带的 SQLite，更早的版本存 JSON 文件）。
 // 用法：node server/server.mjs            （默认 http://127.0.0.1:8080）
 //       PORT=9000 node server/server.mjs
 // 以后做联网对战，也从这里加房间和 WebSocket。
@@ -8,6 +8,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, normalize, extname, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decide, complete, isReady, BrainError } from './providers.mjs';
+import { openStats } from './stats-db.mjs';
+import { cleanGame, cleanHand } from '../js/stats/record.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = normalize(join(HERE, '..'));
@@ -64,7 +66,8 @@ function refuse(req, allowed) {
   return null;
 }
 
-export function createServer({ brains = loadBrains(), env = process.env, fetchImpl, allowedHosts = allowedHostsFrom(env) } = {}) {
+// stats：战绩数据库（openStats 的返回值）；不给就没有 /api/stats
+export function createServer({ brains = loadBrains(), env = process.env, fetchImpl, allowedHosts = allowedHostsFrom(env), stats = null } = {}) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const bad = refuse(req, allowedHosts);
@@ -88,6 +91,25 @@ export function createServer({ brains = loadBrains(), env = process.env, fetchIm
         if (!brain) return send(res, 400, { error: { code: 'unknown_brain', message: '没有这个大脑：' + body.brainId } });
         const text = await complete(brain, String(body.prompt || ''), { env, fetchImpl });
         return send(res, 200, { text });
+      }
+      if (url.pathname === '/api/stats' || url.pathname === '/api/stats/clear') {
+        if (!stats) return send(res, 503, { error: { code: 'no_stats', message: '这台服务器没有打开战绩数据库' } });
+        if (url.pathname === '/api/stats' && req.method === 'GET') {
+          return send(res, 200, { store: { kind: stats.kind, file: stats.file }, ...stats.load() });
+        }
+        if (url.pathname === '/api/stats' && req.method === 'POST') {
+          const body = await readBody(req, 1024 * 1024);
+          const raw = { games: Array.isArray(body.games) ? body.games.slice(0, 500) : [], hands: Array.isArray(body.hands) ? body.hands.slice(0, 2000) : [] };
+          const games = raw.games.map(cleanGame).filter(Boolean);
+          const hands = raw.hands.map(cleanHand).filter(Boolean);
+          stats.save({ games, hands });
+          return send(res, 200, { ok: true, games: games.length, hands: hands.length, dropped: raw.games.length + raw.hands.length - games.length - hands.length });
+        }
+        if (url.pathname === '/api/stats/clear' && req.method === 'POST') {
+          stats.clear();
+          return send(res, 200, { ok: true });
+        }
+        return send(res, 405, { error: { code: 'method', message: '不支持' } });
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: { code: 'method', message: '不支持' } });
       // 静态文件
@@ -114,8 +136,10 @@ export function createServer({ brains = loadBrains(), env = process.env, fetchIm
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv[1])) {
   const brains = loadBrains();
-  createServer({ brains }).listen(PORT, HOST, () => {
+  const stats = await openStats({ file: process.env.STATS_DB || join(ROOT, 'data', 'stats.db') });
+  createServer({ brains, stats }).listen(PORT, HOST, () => {
     console.log(`德州扑克练习场：http://${HOST}:${PORT}`);
+    console.log(`战绩数据库：${stats.file}（${stats.kind === 'sqlite' ? 'SQLite' : 'JSON 文件，Node 22.13 以上会改用 SQLite'}）`);
     console.log(`模型配置：${brains.path}`);
     for (const b of brains.list) console.log(`  ${isReady(b) ? '✓' : '·'} ${b.name || b.id}（${b.type}${b.model ? ' / ' + b.model : ''}）${isReady(b) ? '' : b.apiKeyEnv ? ' 需要环境变量 ' + b.apiKeyEnv : ' 配置不完整'}`);
   });

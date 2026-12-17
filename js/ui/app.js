@@ -10,6 +10,9 @@ import { makeSound } from './sound.js';
 import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
 import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
+import { makeStatsStore } from '../stats/store.js';
+import { handRecord, gameMeta, newGameId, summarize } from '../stats/record.js';
+import { statsHTML, handsTableHTML, mountCharts } from './stats-view.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -64,6 +67,7 @@ const S = {
     chips: 2000, assist: 'auto', tier: 'quick', saveFolded: true, explainBrain: 'page-claude', sound: true,
   },
   game: null,
+  gmeta: null, // 这一局的战绩编号和开局时间 { id, t0 }
   lesson: null, // 教程牌局：{ id, step, bot: {preflop:0,...}, msg, shake }
   notes: [],
   says: {},
@@ -309,6 +313,7 @@ function onHandComplete() {
     return render();
   }
   if (S.practice) markDone(5);
+  const decisions = S.hand && S.hand.handNo === g.handNo ? S.hand.decisions : [];
   if (S.hand && S.hand.handNo === g.handNo) {
     S.hand.net = g.players[0].chips - S.hand.start;
     S.hand.lines = logLines(E.viewFor(g, 0), nameOf).map((l) => ({ k: l.kind, t: l.text }));
@@ -320,7 +325,56 @@ function onHandComplete() {
   if (g.players[0].chips <= 0) S.over = 'lose';
   else if (alive.length === 1) S.over = 'win';
   if (S.over) revealStyles(true);
+  recordHand(decisions);
   render();
+}
+
+// 这一手记进战绩（一局的开局信息和结果也一起存，结果只会从无到有）
+function recordHand(decisions) {
+  const g = S.game;
+  if (!S.gmeta) S.gmeta = { id: newGameId(), t0: Date.now() };
+  const hand = handRecord(g, { gameId: S.gmeta.id, decisions });
+  const meta = gameMeta(g, { id: S.gmeta.id, t0: S.gmeta.t0, mode: S.practice ? 'practice' : 'play', result: S.over });
+  statsDb.record(meta, hand).then(() => { if (S.view === 'stats') renderStats(); });
+}
+
+// ---------- 战绩页 ----------
+let statsSeq = 0;
+let unmountStats = null;
+async function renderStats() {
+  const root = $('view-stats');
+  const seq = ++statsSeq;
+  if (!root.firstElementChild) root.innerHTML = '<p class="st-loading">正在读取战绩……</p>';
+  else root.classList.add('st-busy'); // 重新读取时保留上一次的画面，不闪
+  let d;
+  try {
+    d = await statsDb.load();
+  } catch (e) {
+    d = { games: [], hands: [], where: { kind: 'browser', persistent: false }, warn: '读取战绩失败：' + ((e && e.message) || e) };
+  }
+  if (seq !== statsSeq) return;
+  const s = summarize(d.games, d.hands);
+  unmountStats?.();
+  root.classList.remove('st-busy');
+  const lessons = { done: LESSONS.filter((l) => S.progress[l.id]).length, total: LESSONS.length };
+  const hands = d.hands.slice().sort((a, b) => a.t - b.t);
+  root.innerHTML = statsHTML(s, { where: d.where, warn: d.warn, offline: d.offline, lessons }) + (s.hands ? handsTableHTML(hands) : '');
+  unmountStats = s.hands ? mountCharts(root, s) : null;
+}
+
+function onStatsClick(e) {
+  const t = e.target.closest('button');
+  if (!t) return;
+  if (t.id === 'st-go') setView('play');
+  else if (t.id === 'st-clear') {
+    // 页面里确认（claude.ai 的沙箱页面不允许弹 confirm 对话框）
+    t.parentElement.innerHTML = '<span class="st-ask">所有战绩都会删掉，不能恢复。</span><button class="btn danger small" id="st-clear-yes">确定清空</button><button class="btn ghost small" id="st-clear-no">取消</button>';
+    $('st-clear-no').focus();
+  } else if (t.id === 'st-clear-no') renderStats();
+  else if (t.id === 'st-clear-yes') {
+    t.disabled = true;
+    statsDb.clear().then(() => toast('战绩已清空'), (err) => toast('清空失败：' + ((err && err.message) || err))).then(renderStats);
+  }
 }
 
 function nextHand() {
@@ -362,6 +416,7 @@ function newGame(seats = S.settings.seats) {
   S.notes = [];
   S.says = {};
   S.game = E.createGame({ players, sb: 10, bb: 20 });
+  S.gmeta = { id: newGameId(), t0: Date.now() };
   E.startHand(S.game, { button: Math.floor(Math.random() * players.length) });
   const cl = players.findIndex((p) => p.brain === 'page-claude');
   S.greeting = cl > 0 && brainUsable('page-claude') ? llmGreeting().then((t) => setSay(cl, t)).catch((e) => onBrainError('page-claude', e)) : null;
@@ -434,6 +489,8 @@ let fxObj = null;
 const fx = () => fxObj || (fxObj = makeFx($('table'), $('fx')));
 // 音效：只在牌桌看得见时响（切到教程页、切走标签页都不响）
 const snd = makeSound({ audible: () => $('table').offsetWidth > 0 });
+// 战绩：本地服务器的 SQLite / claude.ai 的数据库 / 这个浏览器，见 js/stats/store.js
+const statsDb = makeStatsStore();
 const SND_ICON = (on) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/>${on ? '<path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' : '<path d="M16.5 9.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'}</svg>`;
 function renderSoundBtn() {
   const b = $('snd');
@@ -932,9 +989,10 @@ function setView(v) {
   if (v !== 'play' && S.rv) { S.rv = null; renderReviewOv(); }
   $('view-learn').hidden = v !== 'learn';
   $('view-play').hidden = v !== 'play';
-  $('tab-learn').setAttribute('aria-current', v === 'learn' ? 'page' : 'false');
-  $('tab-play').setAttribute('aria-current', v === 'play' ? 'page' : 'false');
+  $('view-stats').hidden = v !== 'stats';
+  for (const k of ['learn', 'play', 'stats']) $('tab-' + k).setAttribute('aria-current', v === k ? 'page' : 'false');
   if (v === 'learn') renderLearn();
+  else if (v === 'stats') renderStats();
   else render();
   store.set('view', v);
 }
@@ -942,6 +1000,8 @@ function setView(v) {
 // ---------- 事件 ----------
 function bind() {
   $('tab-learn').onclick = () => setView('learn');
+  $('tab-stats').onclick = () => setView('stats');
+  $('view-stats').addEventListener('click', onStatsClick);
   $('tab-play').onclick = () => { if (S.lesson && S.lesson.done) { S.lesson = null; S.game = null; } setView('play'); };
   $('lesson-list').addEventListener('click', (e) => {
     const b = e.target.closest('[data-lesson]');
@@ -1164,6 +1224,7 @@ function start(data = {}) {
     S.lessonId = data.lessonId || 1;
     S.over = data.over || null;
     if (data.stats && 'score' in data.stats) S.stats = data.stats;
+    S.gmeta = data.gmeta || null;
     S.history = data.history || [];
     S.hand = data.hand || null;
     S.view = data.view || 'learn';
@@ -1175,7 +1236,7 @@ function start(data = {}) {
   // 复盘记录里的完整视图只留在内存里（给模型讲解用），快照里去掉，省空间
   const lite = (h) => h && { ...h, decisions: h.decisions.map(({ view, ...d }) => d) };
   window.claude?.hot?.snapshot?.(() => ({
-    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats,
+    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats, gmeta: S.gmeta,
     history: S.history.map(lite), hand: lite(S.hand),
   }));
   bind();
