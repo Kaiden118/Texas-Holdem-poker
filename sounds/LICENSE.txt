@@ -1,0 +1,6 @@
+这个目录里的音效来自 Kenney 的 Casino Audio (1.1)：https://kenney.nl/assets/casino-audio
+作者 Kenney Vleugels (www.kenney.nl)，授权 Creative Commons Zero (CC0)：
+http://creativecommons.org/publicdomain/zero/1.0/
+
+原包是 OGG 格式。这里挑了其中 28 个，裁掉开头和结尾的静音，转成单声道 64 kbps 的 MP3（各浏览器都能解码），文件名保持原名。
+过牌敲桌和“轮到你”的提示音不在这个包里，是页面用 Web Audio 现场合成的（js/ui/sound.js）。

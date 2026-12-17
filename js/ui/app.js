@@ -6,6 +6,7 @@ import { prepare, grade as gradeStep, handVerdict } from '../ai/review.js';
 import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal, THINK_LIMIT_MS } from '../ai/llm.js';
 import { logLines, showdownNotes } from '../ai/describe.js';
 import { makeFx } from './fx.js';
+import { makeSound } from './sound.js';
 import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
 import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
@@ -60,7 +61,7 @@ const S = {
   lessonId: 1,
   settings: {
     seats: [{ style: 'tag', brain: 'rule' }, { style: 'lag', brain: 'rule' }, { style: 'station', brain: 'rule' }, { style: 'pro', brain: 'rule' }, { style: '', brain: 'rule' }],
-    chips: 2000, assist: 'auto', tier: 'quick', saveFolded: true, explainBrain: 'page-claude',
+    chips: 2000, assist: 'auto', tier: 'quick', saveFolded: true, explainBrain: 'page-claude', sound: true,
   },
   game: null,
   lesson: null, // 教程牌局：{ id, step, bot: {preflop:0,...}, msg, shake }
@@ -431,6 +432,25 @@ const until = () => Math.max(F.dealEnd, F.busyUntil); // 牌还没发完、没�
 const at = (name, start) => `${name}:${Math.round(start - performance.now())}ms;`;
 let fxObj = null;
 const fx = () => fxObj || (fxObj = makeFx($('table'), $('fx')));
+// 音效：只在牌桌看得见时响（切到教程页、切走标签页都不响）
+const snd = makeSound({ audible: () => $('table').offsetWidth > 0 });
+const SND_ICON = (on) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor"/>${on ? '<path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>' : '<path d="M16.5 9.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'}</svg>`;
+function renderSoundBtn() {
+  const b = $('snd');
+  if (!b) return;
+  const on = S.settings.sound !== false;
+  b.innerHTML = SND_ICON(on);
+  b.setAttribute('aria-pressed', String(on));
+  b.title = on ? '音效：开（M 关闭）' : '音效：关（M 打开）';
+  b.setAttribute('aria-label', on ? '音效已打开，点一下关闭' : '音效已关闭，点一下打开');
+}
+function toggleSound() {
+  S.settings.sound = S.settings.sound === false;
+  snd.setOn(S.settings.sound);
+  store.set('settings', S.settings);
+  renderSoundBtn();
+  toast(S.settings.sound ? '音效已打开' : '音效已关闭');
+}
 // 每手的动效状态：已处理的记录条数、上一帧各家的下注、发牌顺序和开始时间、公共牌出现时间、文字跳动时间
 const F = { game: null, hand: -1, logN: 0, bets: [], order: [], dealAt: -1e9, dealMs: 0, peekAt: null, showAt: null, boardAt: [], boardBase: null, marks: {}, busyUntil: 0, dealEnd: 0, wake: 0 };
 // 动画还在进行就返回 [类名, 样式]。用负的 animation-delay：中途重绘时动画从当前进度接着播，不会重播
@@ -472,12 +492,16 @@ function playEvents(g, L, slots) {
     F.showAt = null;
     F.busyUntil = 0;
     F.dealEnd = now + F.dealMs - 30; // 比 step 的定时早一点结束，免得按钮晚一帧出现
+    snd.cancel();
+    if (on) for (let c = 0; c < 2 * F.order.length; c++) snd.play('deal', { at: F.dealAt + c * DEAL_GAP, vol: 0.6 });
+    else if (fresh) snd.play('deal');
+    if (F.peekAt != null) snd.play('flip', { at: F.peekAt + FLIP_MS / 2, vol: 0.45 });
   }
   const events = g.log.slice(F.logN);
   F.logN = g.log.length;
   const prev = F.bets;
   F.bets = g.players.map((p) => p.bet);
-  if (!fx().on() || events.length > 8) return; // 切回牌桌时积压了很多步：直接显示结果，不补播
+  if (events.length > 8) return; // 切回牌桌时积压了很多步：直接显示结果，不补播（关掉动画时筹码不飞，声音照样响）
   const f = fx();
   const seatPt = (i) => f.pct(L.seat[slots[i]]);
   const potPt = f.pt($('pot'));
@@ -493,7 +517,7 @@ function playEvents(g, L, slots) {
     collected = true;
     let any = false;
     prev.forEach((b, i) => { if (b > 0) { any = true; f.fly(betPt(i), potPt, { color: chipColor(b), n: 2 }); } });
-    if (any) { f.bump($('pot'), FLY_MS - 60); t = FLY_MS - 80; }
+    if (any) { f.bump($('pot'), FLY_MS - 60); snd.play('rake', { at: now + FLY_MS - 120, vol: 0.8 }); t = FLY_MS - 80; }
   };
   for (const e of events) {
     if (e.t === 'blind' || (e.t === 'act' && (e.a === 'call' || e.a === 'bet' || e.a === 'raise'))) {
@@ -501,16 +525,23 @@ function playEvents(g, L, slots) {
       f.fly(seatPt(e.seat), betPt(e.seat), { delay: t, color: chipColor(amt), n: e.t === 'blind' ? 1 : e.allIn ? 4 : 2, fade: !L.bet });
       F.marks['pop' + e.seat] = now + t;
       F.marks['bet' + e.seat] = now + t + FLY_MS * 0.7;
+      snd.play(e.t === 'act' && e.allIn ? 'chips' : 'chip', { at: now + t + FLY_MS * 0.7, vol: e.t === 'blind' ? 0.6 : 0.9 });
     } else if (e.t === 'act') {
       F.marks['pop' + e.seat] = now + t;
+      snd.play(e.a === 'check' ? 'knock' : 'fold', { at: now + t });
     } else if (e.t === 'street') {
       collect();
       F.boardBase = now + t;
     } else if (e.t === 'win') {
       collect();
       // 摊牌：先把要亮的牌翻开，再把底池推给赢家
-      if (e.showdown && F.showAt == null) { F.showAt = now + t; t += FLIP_MS + 300; }
+      if (e.showdown && F.showAt == null) {
+        F.showAt = now + t;
+        g.players.forEach((p, i) => { if (i && p.shown && !p.folded) snd.play('flip', { at: F.showAt + FLIP_MS / 2 + i * 40, vol: 0.7 }); });
+        t += FLIP_MS + 300;
+      }
       f.fly(potPt, seatPt(e.seat), { delay: t + 120, color: chipColor(e.amount), n: 4, dur: 520 });
+      snd.play('rake', { at: now + t + 120 + 300 });
       F.marks['pop' + e.seat] = now + t + 120 + 520;
     }
   }
@@ -539,8 +570,14 @@ function renderTable() {
   let nNew = 0;
   for (let k = 0; k < g.board.length; k++) {
     if (F.boardAt[k] == null) {
-      F.boardAt[k] = fx().on() ? (F.boardBase ?? now) + 150 + nNew++ * BOARD_GAP : -1e9;
+      const anim = fx().on();
+      F.boardAt[k] = anim ? (F.boardBase ?? now) + 150 + nNew * BOARD_GAP : -1e9;
       F.busyUntil = Math.max(F.busyUntil, F.boardAt[k] + BOARD_MS);
+      if (anim) {
+        snd.play('deal', { at: F.boardAt[k], vol: 0.7 });
+        snd.play('flip', { at: F.boardAt[k] + BOARD_SLIDE + FLIP_MS / 2 });
+      } else snd.play('flip', { at: now + nNew * 90 });
+      nNew++;
     }
   }
   F.boardBase = null;
@@ -554,6 +591,7 @@ function renderTable() {
     const [x, y] = L.seat[slot];
     const me = i === 0;
     const turn = !done && g.toAct === i && !g.roundOver && wait <= 0;
+    if (turn && me && F.turnKey !== g.handNo + ':' + g.log.length) { F.turnKey = g.handNo + ':' + g.log.length; snd.play('turn'); }
     const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', x < 30 && 'sl', x > 70 && 'sr', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
     let cards = '';
     if (!p.out && p.hole.length) {
@@ -975,6 +1013,7 @@ function bind() {
     const k = e.key.toLowerCase();
     const g = S.game;
     if (k === 'n') return nextHand();
+    if (k === 'm') return toggleSound();
     if (!g || g.toAct !== 0 || g.roundOver) return;
     const la = E.legalActions(g);
     if (k === 'f' && la.canCall) humanAct({ type: 'fold' });
@@ -1140,6 +1179,11 @@ function start(data = {}) {
     history: S.history.map(lite), hand: lite(S.hand),
   }));
   bind();
+  // 音效：浏览器要用户先点一下或按一下键才允许出声
+  snd.setOn(S.settings.sound !== false);
+  renderSoundBtn();
+  $('snd')?.addEventListener('click', toggleSound);
+  for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, () => snd.unlock(), true);
   // 开局设置的遮罩从标题栏下方开始，标题栏里的页面切换始终能点
   const hdr = document.querySelector('claude-header');
   if (hdr) {
