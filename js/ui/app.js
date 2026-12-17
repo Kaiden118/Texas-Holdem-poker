@@ -11,6 +11,7 @@ import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
 import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
 import { makeStatsStore } from '../stats/store.js';
+import { makeHabit, thinkMs } from '../ai/persona.js';
 import { handRecord, gameMeta, newGameId, summarize } from '../stats/record.js';
 import { statsHTML, handsTableHTML, mountCharts } from './stats-view.js';
 
@@ -68,6 +69,7 @@ const S = {
   },
   game: null,
   gmeta: null, // 这一局的战绩编号和开局时间 { id, t0 }
+  habits: {}, // 每个机器人座位自己的习惯（出手快慢、下注大小、会不会慢打），见 js/ai/persona.js
   lesson: null, // 教程牌局：{ id, step, bot: {preflop:0,...}, msg, shake }
   notes: [],
   over: null,
@@ -147,7 +149,8 @@ function step() {
   if (g.roundOver) return schedule(() => { E.advance(g); step(); }, Math.max(800, busy + 300));
   const p = g.players[g.toAct];
   if (p.kind === 'human') return busy > 0 ? schedule(prepareHumanTurn, busy + 30) : prepareHumanTurn();
-  schedule(() => botAct(g.toAct), busy + 800 + Math.random() * 700); // 机器人想 0.8 到 1.5 秒，“轮到谁”的框看得清
+  // 教程里机器人固定想 0.8 到 1.5 秒；平时先停一下，想多久由 botAct 按这一步难不难、押得大不大来定
+  schedule(() => botAct(g.toAct), busy + (S.lesson ? 800 + Math.random() * 700 : 250));
 }
 
 // 网页内置 Claude 这个页面里是否已经调用过（第一次可能先弹授权，限时放宽）
@@ -161,12 +164,14 @@ async function botAct(seat) {
   const hand = g.handNo;
   const view = E.viewFor(g, seat);
   let res = null;
+  let asked = false; // 这一步问过模型
   if (S.lesson) {
     const list = SCRIPT.bot[g.stage] || [];
     const i = S.lesson.bot[g.stage] || 0;
     if (list[i]) { res = { action: list[i], reasons: list[i].why ? [list[i].why] : [], src: 'script' }; S.lesson.bot[g.stage] = i + 1; }
   } else if (p.kind === 'llm' && brainUsable(p.brain) && !(S.settings.saveFolded && g.players[0].folded)) {
     const ctrl = new AbortController();
+    asked = true;
     S.thinking = seat;
     S.llmCtrl = ctrl;
     // 网页内置 Claude 在这个页面的第一次调用可能先弹授权：这一次不显示倒计时、最多等 60 秒，免得用户还在看弹窗就超时
@@ -189,10 +194,20 @@ async function botAct(seat) {
     }
     if (S.game !== g || g.handNo !== hand || g.toAct !== seat) return;
   }
+  let wait = 0;
   if (!res) {
-    const d = decide(view, p.style || 'pro');
+    const t0 = performance.now();
+    const habit = S.lesson ? null : S.habits[seat] || (S.habits[seat] = makeHabit(p.style));
+    const d = decide(view, p.style || 'pro', { habit });
     res = { action: d.action, reasons: d.reasons, src: p.kind === 'llm' ? 'fallback' : 'rule' };
+    // 模型已经实打实想过（没答上才由规则代打）就不再等；否则像真人一样按难度想一会儿。你弃牌后旁观时快一些
+    if (habit && !asked) wait = thinkMs(d, habit) * (g.players[0].folded ? 0.6 : 1) - (performance.now() - t0);
   }
+  if (wait > 30) return schedule(() => { if (S.game === g && g.handNo === hand && g.toAct === seat && !S.over) finishBot(g, seat, res); }, wait);
+  finishBot(g, seat, res);
+}
+
+function finishBot(g, seat, res) {
   const la = E.legalActions(g);
   const action = E.normalizeAction(g, res.action);
   const label = actionLabel(action, la);
@@ -406,6 +421,7 @@ function newGame(seats = S.settings.seats) {
   S.setup = false;
   S.notes = [];
   S.game = E.createGame({ players, sb: 10, bb: 20 });
+  S.habits = Object.fromEntries(players.map((p, i) => [i, p.kind === 'human' ? null : makeHabit(p.style)]).filter(([, h]) => h));
   S.gmeta = { id: newGameId(), t0: Date.now() };
   E.startHand(S.game, { button: Math.floor(Math.random() * players.length) });
   setView('play');
@@ -1210,6 +1226,7 @@ function start(data = {}) {
     S.over = data.over || null;
     if (data.stats && 'score' in data.stats) S.stats = data.stats;
     S.gmeta = data.gmeta || null;
+    S.habits = data.habits || {};
     S.history = data.history || [];
     S.hand = data.hand || null;
     S.view = data.view || 'learn';
@@ -1221,7 +1238,7 @@ function start(data = {}) {
   // 复盘记录里的完整视图只留在内存里（给模型讲解用），快照里去掉，省空间
   const lite = (h) => h && { ...h, decisions: h.decisions.map(({ view, ...d }) => d) };
   window.claude?.hot?.snapshot?.(() => ({
-    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats, gmeta: S.gmeta,
+    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats, gmeta: S.gmeta, habits: S.habits,
     history: S.history.map(lite), hand: lite(S.hand),
   }));
   bind();

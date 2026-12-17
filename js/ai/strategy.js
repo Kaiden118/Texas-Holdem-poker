@@ -136,9 +136,9 @@ function roundChips(x, bb) {
   const unit = Math.max(1, Math.round(bb / 2));
   return Math.round(x / unit) * unit;
 }
-function sizeTo(ctx, to) {
+function sizeTo(ctx, to, round = true) {
   const { la, pot } = ctx;
-  let t = roundChips(to, ctx.bb);
+  let t = round ? roundChips(to, ctx.bb) : Math.round(to);
   t = Math.max(la.minTo, Math.min(la.maxTo, t));
   if (la.maxTo - t < pot * 0.3) t = la.maxTo; // 剩下的筹码太少，不如直接全下
   return { type: 'raise', amount: t };
@@ -322,13 +322,54 @@ function postflop(ctx, style, roll, advice) {
   return { action: { type: 'fold' }, R, kind: 'fold' };
 }
 
-// 机器人决策：返回 { action, reasons }
-export function decide(view, styleKey = 'pro', { rng = Math.random, trials = 700 } = {}) {
+// 按这个人的习惯改下注大小、偶尔慢打（见 persona.js）。只用于机器人，助手不用。
+// 人下注常用整数：200 以下按 10，1000 以下按 25，再大按 50
+function roundHuman(x, bb) {
+  const unit = x < 10 * bb ? Math.max(1, Math.round(bb / 2)) : x < 50 * bb ? Math.round(bb * 1.25) : Math.round(bb * 2.5);
+  return Math.round(x / unit) * unit;
+}
+function humanize(r, ctx, habit, rng) {
+  const { la, pot, bb } = ctx;
+  const noise = () => 0.88 + rng() * 0.24; // ±12%
+  const sized = (to) => sizeTo(ctx, roundHuman(to, bb), false);
+  if (r.kind === 'open') {
+    const big = habit.bigOpen && ctx.top <= 0.04; // 拿到 AA、KK 这类牌时开得更大
+    const mult = Math.max(habit.open, ctx.myPos === 'SB' ? 3 : 0) * (big ? 1.5 : 1);
+    const R = r.R.concat(big ? '拿到顶级起手牌，开得比平时大。' : []);
+    return { ...r, R, action: sized((mult + ctx.pre.limpers.length) * bb) };
+  }
+  if (ctx.stage === 'preflop' || r.action.type !== 'raise') return r;
+  const strength = (ctx.equity ?? 0) * (ctx.models.length + 1);
+  if (r.kind === 'value') {
+    if (ctx.stage !== 'river' && strength >= 1.7 && ctx.models.length <= 2 && rng() < habit.trap) {
+      return { ...r, kind: 'trap', action: { type: 'check' }, R: r.R.slice(0, -1).concat('牌很强，故意过牌慢打，等对手下注再加注。') };
+    }
+    const action = sized(pot * habit.bet * (strength > 1.6 ? 1.2 : 1) * noise());
+    return { ...r, action, R: r.R.slice(0, -1).concat(`你领先的可能性大，下注约 ${Math.round((action.amount / pot) * 100)}% 底池拿价值。`) };
+  }
+  if (r.kind === 'cbet') return { ...r, action: sized(pot * Math.min(habit.bet, 0.5) * noise()) };
+  if (r.kind === 'semibluff' || r.kind === 'bluff') return { ...r, action: sized(pot * habit.bet * noise()) };
+  if (r.kind === 'raiseValue' || r.kind === 'bluffRaise') return { ...r, action: sized(ctx.view.currentBet + (pot + la.toCall) * 0.8 * noise()) };
+  return r;
+}
+
+// 机器人决策：返回 { action, reasons, equity, label, kind, spot }。
+// habit（persona.js 的 makeHabit）：给了就按这个人的习惯打（下注大小、偶尔慢打）；不给就是标准打法
+export function decide(view, styleKey = 'pro', { rng = Math.random, trials = 700, habit = null } = {}) {
   const style = STYLES[styleKey] || STYLES.pro;
   const ctx = analyze(view, { trials, rng });
   if (!ctx) return null;
-  const r = ctx.stage === 'preflop' ? preflop(ctx, style, rng, false) : postflop(ctx, style, rng, false);
-  return { action: r.action, reasons: r.R, equity: ctx.equity, label: actionLabel(r.action, ctx.la) };
+  let r = ctx.stage === 'preflop' ? preflop(ctx, style, rng, false) : postflop(ctx, style, rng, false);
+  if (habit) r = humanize(r, ctx, habit, rng);
+  const { la } = ctx;
+  const invest = r.action.type === 'call' ? la.callAmount : r.action.type === 'raise' ? r.action.amount - ctx.me.bet : 0;
+  const strong = ctx.stage === 'preflop' ? ctx.top <= 0.04 : (ctx.equity ?? 0) * (ctx.models.length + 1) >= 1.6;
+  const spot = {
+    stage: ctx.stage, bb: ctx.bb, invest, stack: ctx.me.chips, strong,
+    facingRaise: ctx.stage === 'preflop' && ctx.pre.level >= 1 && !la.canCheck,
+    need: la.canCheck ? null : requiredEquity(ctx, style).need,
+  };
+  return { action: r.action, reasons: r.R, equity: ctx.equity, label: actionLabel(r.action, la), kind: r.kind, spot };
 }
 
 // 助手建议：确定性的均衡型打法 + 完整理由
