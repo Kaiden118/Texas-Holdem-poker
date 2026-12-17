@@ -14,6 +14,7 @@ import { makeStatsStore } from '../stats/store.js';
 import { makeHabit, thinkMs } from '../ai/persona.js';
 import { handRecord, gameMeta, newGameId, summarize } from '../stats/record.js';
 import { statsHTML, handsTableHTML, mountCharts } from './stats-view.js';
+import { onlineMode, call as netCall, connect, saved as savedRooms } from '../net/online.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -66,6 +67,7 @@ const S = {
   settings: {
     seats: [{ style: 'tag', brain: 'rule' }, { style: 'lag', brain: 'rule' }, { style: 'station', brain: 'rule' }, { style: 'pro', brain: 'rule' }, { style: '', brain: 'rule' }],
     chips: 2000, assist: 'auto', tier: 'quick', saveFolded: true, explainBrain: 'page-claude', sound: true,
+    room: { name: '', seats: ['friend', 'friend', 'tag', '', ''], chips: 2000, turn: 30, assist: true }, // 开联机房间的设置
   },
   game: null,
   gmeta: null, // 这一局的战绩编号和开局时间 { id, t0 }
@@ -93,6 +95,7 @@ const S = {
   hand: null, // 进行中这手牌的复盘记录
   history: [], // 打完的牌：{ handNo, start, net, lines, decisions: [{ spot, action, result, view }] }，最多 30 手
   rv: null, // 复盘界面的状态
+  online: null, // 联机：{ code, token, d: 服务器发来的最新状态, recvAt, conn, busy, net, err }。S.game 是服务器给的视图（自己坐 0 号位）
 };
 
 // ---------- 工具 ----------
@@ -117,14 +120,17 @@ function toast(msg) {
 }
 
 const nameOf = (seat) => (seat === 0 ? '你' : S.game.players[seat].name);
+// 这一步的标识：同一局、同一手、同一个时刻。联机时每次更新都是新对象，不能拿对象本身比
+const turnKey = (g) => (g.gid || '') + ':' + g.handNo + ':' + g.log.length;
+const assistAllowed = () => !S.online || !!S.online.d?.settings.assist;
 const hidden = (p) => !!(p.secret && S.game && !S.game.revealed);
-const personaKey = (p) => (p.kind === 'human' ? 'human' : p.kind === 'llm' ? 'llm' : hidden(p) ? 'anon' : p.style);
+const personaKey = (p) => (p.kind === 'human' ? (p.seat === 0 ? 'human' : 'friend') : p.kind === 'llm' ? 'llm' : hidden(p) ? 'anon' : p.style);
 const styleName = (p) => {
-  if (p.kind === 'human') return '';
+  if (p.kind === 'human' || p.kind === 'open') return '';
   const st = hidden(p) ? '类型未知' : (STYLES[p.style]?.name || '') + (p.secret ? '（随机）' : '');
   return p.kind === 'llm' ? `${st} · 模型` : st;
 };
-const avatarOf = (p) => avatar(personaKey(p), p.kind === 'llm' || hidden(p) ? BOT_COLORS[(p.seat || 0) % BOT_COLORS.length] : undefined);
+const avatarOf = (p) => avatar(personaKey(p), p.kind === 'llm' || hidden(p) || personaKey(p) === 'friend' ? BOT_COLORS[(p.seat || 0) % BOT_COLORS.length] : undefined, [...(p.name || '友')][0]);
 
 function revealStyles(silent) {
   const g = S.game;
@@ -143,7 +149,7 @@ function schedule(fn, ms) {
 function step() {
   render();
   const g = S.game;
-  if (!g || S.over) return;
+  if (!g || S.over || S.online) return; // 联机时牌局在房主的服务器上推进
   if (g.stage === 'complete') return onHandComplete();
   const busy = Math.max(0, until() - performance.now()); // 牌还在发、在翻：等翻开了再发下一张、再行动
   if (g.roundOver) return schedule(() => { E.advance(g); step(); }, Math.max(800, busy + 300));
@@ -234,7 +240,7 @@ function onBrainError(brain, e) {
 function prepareHumanTurn() {
   const g = S.game;
   const la = E.legalActions(g);
-  const key = g.handNo + ':' + g.log.length;
+  const key = turnKey(g);
   if (S.adviceKey !== key) {
     S.adviceKey = key;
     S.advice = null;
@@ -248,14 +254,15 @@ function prepareHumanTurn() {
     }
   }
   render();
-  if (!S.lesson && S.settings.assist !== 'off' && (S.settings.assist === 'auto' || S.adviceAsked) && !S.advice) computeAdvice();
+  if (!S.lesson && assistAllowed() && S.settings.assist !== 'off' && (S.settings.assist === 'auto' || S.adviceAsked) && !S.advice) computeAdvice();
 }
 
 function computeAdvice() {
-  const g = S.game;
+  if (!assistAllowed()) return;
   const key = S.adviceKey;
   setTimeout(() => {
-    if (S.game !== g || S.adviceKey !== key || g.toAct !== 0) return;
+    const g = S.game; // 联机时这期间可能换了新对象：按这一步的标识认
+    if (!g || S.adviceKey !== key || turnKey(g) !== key || g.toAct !== 0) return;
     const r = prepare(E.viewFor(g, 0));
     S.advice = r && r.advice;
     S.spot = r && r.spot;
@@ -272,7 +279,7 @@ function defaultRaise(la) {
 
 function humanAct(action) {
   const g = S.game;
-  if (!g || g.toAct !== 0 || g.roundOver || performance.now() < until()) return;
+  if (!g || g.toAct !== 0 || g.roundOver || g.stage === 'complete' || performance.now() < until() || S.online?.busy) return;
   const la = E.legalActions(g);
   if (action.type === 'raise') {
     let to = Math.round(Number(action.amount));
@@ -291,23 +298,36 @@ function humanAct(action) {
     S.lesson.step++;
   }
   const note = { seat: 0, stage: g.stage, label: actionLabel(action, la), reasons: [], src: 'human' };
+  let dec = null;
   if (!S.lesson) {
     // 复盘用：记下这一步的局面并打分（没显示过建议也照算，只在这手结束后给你看）
     const view = E.viewFor(g, 0);
-    let spot = S.spot && S.adviceKey === g.handNo + ':' + g.log.length ? S.spot : null;
+    let spot = S.spot && S.adviceKey === turnKey(g) ? S.spot : null;
     if (!spot) spot = prepare(view)?.spot;
     if (spot) {
-      const result = gradeStep(spot, action);
+      dec = { spot, action, result: gradeStep(spot, action), view };
       S.stats.n++;
-      S.stats.score += result.score;
+      S.stats.score += dec.result.score;
       if (!S.hand || S.hand.handNo !== g.handNo) {
         const me = g.players[0];
         S.hand = { handNo: g.handNo, start: me.chips + me.committed, decisions: [] }; // 第一次行动前只投入了盲注
       }
-      S.hand.decisions.push({ spot, action, result, view });
+      S.hand.decisions.push(dec);
     }
   }
   S.notes.push(note);
+  if (S.online) {
+    // 先记下（服务器的新状态可能比回复先到），没发成功再撤回
+    const undo = () => {
+      S.notes = S.notes.filter((n) => n !== note);
+      if (dec && S.hand) {
+        S.hand.decisions = S.hand.decisions.filter((x) => x !== dec);
+        S.stats.n--;
+        S.stats.score -= dec.result.score;
+      }
+    };
+    return onlineAct(g, action, undo);
+  }
   E.applyAction(g, 0, action);
   step();
 }
@@ -328,10 +348,12 @@ function onHandComplete() {
     if (S.history.length > 30) S.history.shift();
     S.hand = null;
   }
-  const alive = g.players.filter((p) => p.chips > 0);
-  if (g.players[0].chips <= 0) S.over = 'lose';
-  else if (alive.length === 1) S.over = 'win';
-  if (S.over) revealStyles(true);
+  if (!S.online) { // 联机是现金桌：输光了可以补码，没有"整局结束"
+    const alive = g.players.filter((p) => p.chips > 0);
+    if (g.players[0].chips <= 0) S.over = 'lose';
+    else if (alive.length === 1) S.over = 'win';
+    if (S.over) revealStyles(true);
+  }
   recordHand(decisions);
   render();
 }
@@ -341,7 +363,7 @@ function recordHand(decisions) {
   const g = S.game;
   if (!S.gmeta) S.gmeta = { id: newGameId(), t0: Date.now() };
   const hand = handRecord(g, { gameId: S.gmeta.id, decisions });
-  const meta = gameMeta(g, { id: S.gmeta.id, t0: S.gmeta.t0, mode: S.practice ? 'practice' : 'play', result: S.over });
+  const meta = gameMeta(g, { id: S.gmeta.id, t0: S.gmeta.t0, mode: S.online ? 'online' : S.practice ? 'practice' : 'play', result: S.over });
   statsDb.record(meta, hand).then(() => { if (S.view === 'stats') renderStats(); });
 }
 
@@ -386,7 +408,7 @@ function onStatsClick(e) {
 
 function nextHand() {
   const g = S.game;
-  if (!g || g.stage !== 'complete' || S.over) return;
+  if (!g || g.stage !== 'complete' || S.over || S.online) return;
   S.notes = [];
   S.claudeText = '';
   E.startHand(g);
@@ -420,6 +442,7 @@ function newGame(seats = S.settings.seats) {
   S.over = null;
   S.setup = false;
   S.notes = [];
+  S.adviceKey = '';
   S.game = E.createGame({ players, sb: 10, bb: 20 });
   S.habits = Object.fromEntries(players.map((p, i) => [i, p.kind === 'human' ? null : makeHabit(p.style)]).filter(([, h]) => h));
   S.gmeta = { id: newGameId(), t0: Date.now() };
@@ -432,6 +455,7 @@ function startLessonHand() {
   S.over = null;
   S.setup = false;
   S.notes = [];
+  S.adviceKey = '';
   S.game = E.createGame({ players: SCRIPT.players, sb: 10, bb: 20, seed: 1 });
   E.startHand(S.game, { button: SCRIPT.button, rig: SCRIPT.rig });
   S.lesson = { id: SCRIPT.lessonId, step: 0, bot: {}, msg: '', done: false };
@@ -450,6 +474,188 @@ function markDone(id) {
   if (S.progress[id]) return;
   S.progress[id] = true;
   store.set('progress', S.progress);
+}
+
+// ---------- 联机 ----------
+// 牌局在房主的服务器上：这里只接收状态、画出来、把你的选择发过去。机器人也在服务器上出牌。
+function onlineState(d) {
+  const O = S.online;
+  if (!O) return;
+  if (d.closed || d.gone || d.left) {
+    const why = d.closed === 'idle' ? '房间太久没人，已经关了' : d.closed ? '房主关闭了房间' : d.left ? '你离开了房间' : d.message || '你已经不在这个房间里了';
+    return endOnline(why);
+  }
+  const prev = S.game;
+  const g = d.game;
+  O.d = d;
+  O.recvAt = performance.now();
+  if (!prev || prev.handNo !== g.handNo || prev.gid !== g.gid) {
+    S.notes = [];
+    S.claudeText = '';
+  }
+  S.game = g;
+  if (g.stage === 'complete') {
+    if (O.nextHand !== g.handNo) { O.nextHand = g.handNo; O.nextStart = O.recvAt; }
+    O.nextEnd = d.next != null ? O.recvAt + d.next : 0;
+    // 这手你上了桌：记进复盘和战绩（只记一次）
+    if (O.doneHand !== g.handNo && g.players[0].hole.length) {
+      O.doneHand = g.handNo;
+      onHandComplete();
+    }
+  }
+  render();
+  if (g.toAct === 0 && !g.roundOver && g.stage !== 'complete' && g.stage !== 'idle' && !d.me.away) {
+    const busy = Math.max(0, until() - performance.now()); // 发牌、翻牌的动画播完再给按钮
+    if (busy > 0) schedule(() => { if (S.game && turnKey(S.game) === turnKey(g)) prepareHumanTurn(); }, busy + 30);
+    else prepareHumanTurn();
+  }
+}
+
+async function onlineAct(g, action, undo) {
+  const O = S.online;
+  O.busy = true;
+  render();
+  try {
+    const d = await netCall('act', { code: O.code, token: O.token, hand: g.handNo, n: g.log.length, action });
+    O.busy = false;
+    O.conn?.take(d);
+  } catch (e) {
+    undo();
+    O.busy = false;
+    toast(e.code === 'stale' || e.code === 'not_your_turn' ? '这一步没发出去：牌局刚刚变了' : `没发出去：${e.message}`);
+  }
+  render();
+}
+
+// 进入房间：有口令就直接回到座位，没有就先问昵称
+function enterRoom(code, token) {
+  const old = savedRooms.get(code);
+  S.online = { code, token: token || old?.token || null, gmeta: old?.gmeta || null, d: null, conn: null, busy: false, net: 'ok', err: '' };
+  S.game = null;
+  S.setup = false;
+  S.over = null;
+  S.lesson = null;
+  S.practice = false;
+  S.history = [];
+  S.hand = null;
+  S.stats = { n: 0, score: 0 };
+  S.notes = [];
+  S.adviceKey = '';
+  try { history.replaceState(null, '', location.pathname + '?room=' + code); } catch { /* 沙箱页面 */ }
+  setView('play');
+  if (S.online.token) joinRoom();
+}
+
+async function joinRoom() {
+  const O = S.online;
+  if (!O || O.busy) return;
+  const name = (S.settings.room.name || '').trim();
+  if (!O.token && !name) { O.err = '先起个昵称'; return render(); }
+  O.busy = true;
+  O.err = '';
+  render();
+  try {
+    const r = await netCall('join', { code: O.code, token: O.token, name });
+    if (S.online !== O) return;
+    O.token = r.token;
+    if (!O.gmeta) O.gmeta = { id: newGameId(), t0: Date.now() };
+    S.gmeta = O.gmeta; // 战绩：同一个房间算一局，刷新页面也接着记
+    savedRooms.set(O.code, { token: O.token, gmeta: O.gmeta });
+    O.conn = connect({ code: O.code, token: O.token }, {
+      onState: onlineState,
+      onStatus: (st) => { if (S.online === O) { O.net = st; renderActions(); } },
+    });
+  } catch (e) {
+    if (S.online !== O) return;
+    if (O.token) { O.token = null; savedRooms.drop(O.code); } // 口令失效（被清出座位）：重新起名加入
+    O.err = e.message;
+  }
+  O.busy = false;
+  render();
+}
+
+function endOnline(msg) {
+  const O = S.online;
+  if (!O) return;
+  O.conn?.stop();
+  savedRooms.drop(O.code);
+  S.online = null;
+  S.game = null;
+  S.setup = false;
+  S.gmeta = null;
+  try { history.replaceState(null, '', location.pathname); } catch { /* 沙箱页面 */ }
+  if (msg) toast(msg);
+  render();
+}
+
+async function createRoom() {
+  const c = S.settings.room;
+  if (!c.seats.includes('friend')) return toast('至少给朋友留一个座位');
+  store.set('settings', S.settings);
+  const btn = $('on-create');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await netCall('create', { name: c.name, seats: c.seats.filter(Boolean), chips: c.chips, turn: c.turn, assist: c.assist });
+    enterRoom(r.code, r.token);
+  } catch (e) {
+    toast('开房失败：' + e.message);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function roomCmd(op) {
+  const O = S.online;
+  if (!O || O.busy) return;
+  O.busy = true;
+  render();
+  try {
+    const d = await netCall(op, { code: O.code, token: O.token });
+    O.busy = false;
+    if (op === 'leave' || op === 'close') return endOnline(op === 'close' ? '房间已关闭' : '你离开了房间');
+    O.conn?.take(d);
+  } catch (e) {
+    O.busy = false;
+    toast(e.message);
+  }
+  render();
+}
+
+// 右边的房间面板：房间号、邀请地址、谁在桌上
+function renderRoom() {
+  const el = $('room');
+  const O = S.online;
+  el.hidden = !O || !O.d;
+  $('btn-setup').hidden = !!O;
+  if (el.hidden) return;
+  const d = O.d;
+  const inv = d.invite;
+  const here = location.origin + location.pathname + '?room=' + d.code;
+  // 复制按钮：只有安全上下文（localhost、https）里浏览器才给剪贴板；局域网 http 地址上就让人手动选中复制
+  const copyable = window.isSecureContext && !!navigator.clipboard;
+  const linkBox = (u) => `<div class="room-linkrow"><input class="room-link" readonly value="${esc(u)}" aria-label="邀请地址">${copyable ? `<button class="btn ghost small" data-copy="${esc(u)}">复制</button>` : ''}</div>`;
+  let invite;
+  if (!d.me.host) invite = `<p class="muted small">把这个地址发给别的朋友，他们也能坐进空位：</p>${linkBox(here)}`;
+  else if (inv && inv.open) {
+    invite = `<p class="muted small">同一个 Wi-Fi 的朋友，用手机或电脑打开：</p>${(inv.urls.length ? inv.urls : [here]).map(linkBox).join('')}
+      <details class="room-more"><summary>朋友不在同一个网络？</summary><p class="muted small">在这台电脑上另开一个终端，运行 <code>cloudflared tunnel --url http://localhost:${inv.port}</code>，把它给出的 <code>https://….trycloudflare.com</code> 地址后面加上 <code>/?room=${esc(d.code)}</code> 发给朋友。不用注册；关掉那个终端，外面就连不进来了。详见 README。</p></details>`;
+  } else invite = `<p class="muted small">现在的服务器只接受这台电脑。要让朋友连进来，关掉它，用 <code>npm run host</code> 重新启动，再开一个房间。</p>`;
+  const rows = d.seats
+    .map((x, i) => {
+      if (x.kind === 'open') return `<li class="off"><span>空位</span><span></span><span class="muted">等人加入</span></li>`;
+      const p = S.game.players[i];
+      const st = x.kind === 'bot' ? '机器人' : i === 0 ? (x.host ? '房主' : '') : friendTag(x);
+      const net = x.net ? `<b class="${x.net > 0 ? 'up' : 'down'}">${x.net > 0 ? '+' : ''}${fmt(x.net)}</b>` : '<b>0</b>';
+      return `<li class="${x.kind === 'human' && (!x.online || x.away) ? 'off' : ''}"><span>${esc(i === 0 ? '你' : x.name)}</span><span class="num">${fmt(p.chips)} · ${net}</span><span class="muted">${esc(st)}</span></li>`;
+    })
+    .join('');
+  const confirm = O.confirm;
+  const quit = d.me.host
+    ? confirm ? '<span class="st-ask">所有人都会被请出房间。</span><button class="btn danger small" id="on-close-yes">确定关闭</button><button class="btn ghost small" id="on-quit-no">取消</button>' : '<button class="btn ghost small" id="on-close">关闭房间</button>'
+    : confirm ? '<span class="st-ask">这手还没打完的话，由服务器替你弃牌。</span><button class="btn danger small" id="on-leave-yes">确定离开</button><button class="btn ghost small" id="on-quit-no">取消</button>' : '<button class="btn ghost small" id="on-leave">离开房间</button>';
+  el.innerHTML = `<header><h2>房间 <span class="room-code">${esc(d.code)}</span></h2><span class="muted small">盲注 ${d.settings.sb}/${d.settings.bb} · 限时 ${d.settings.turn} 秒${d.settings.assist ? '' : ' · 不开助手'}</span></header>
+    ${invite}
+    <ul class="room-list" aria-label="桌上的人（筹码 · 输赢）">${rows}</ul>
+    <div class="room-tools">${quit}</div>`;
 }
 
 // ---------- 渲染：牌桌 ----------
@@ -529,11 +735,12 @@ function startDealt() {
 // 读出这次重绘之前新增的牌局记录，安排筹码飞行和文字跳动
 function playEvents(g, L, slots) {
   const now = performance.now();
-  if (F.game !== g || F.hand !== g.handNo) {
+  const gk = g.gid || g; // 联机时每次更新都是新对象：按房间认
+  if (F.game !== gk || F.hand !== g.handNo) {
     const fresh = g.board.length === 0 && g.log.every((e) => e.t === 'blind');
     const n = g.players.length;
     fx().clear(); // 上一手没飞完的筹码
-    F.game = g;
+    F.game = gk;
     F.hand = g.handNo;
     F.boardAt = fresh ? [] : g.board.map(() => -1e9); // 中途接上的一手（比如重新打开页面）：已经在桌上的公共牌不再重发一遍
     F.boardBase = null;
@@ -646,10 +853,17 @@ function renderTable() {
   clearTimeout(F.wake);
   if (wait > 0) F.wake = setTimeout(render, wait + 20);
   let html = '';
+  const seatInfo = S.online?.d?.seats || []; // 联机：谁在线、谁暂离、哪个是空位
   g.players.forEach((p, i) => {
     const slot = slots[i];
     const [x, y] = L.seat[slot];
     const me = i === 0;
+    const info = seatInfo[i];
+    if (info && info.kind === 'open') {
+      html += `<div class="seat out open${x >= 35 && x <= 65 ? ' mid' : ''}${x < 30 ? ' sl' : ''}${x > 70 ? ' sr' : ''}" style="left:${x}%;top:${y}%"><div class="hole"></div>
+        <div class="plate"><div class="avatar empty"></div><div class="info"><b>空位</b><span>可加入</span></div></div></div>`;
+      return;
+    }
     const turn = !done && g.toAct === i && !g.roundOver && wait <= 0;
     if (turn && me && F.turnKey !== g.handNo + ':' + g.log.length) { F.turnKey = g.handNo + ':' + g.log.length; snd.play('turn'); }
     const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', x < 30 && 'sl', x > 70 && 'sr', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
@@ -674,7 +888,9 @@ function renderTable() {
     }
     let status = '';
     let scls = '';
-    if (p.out) status = '离桌';
+    if (p.out && info && p.chips > 0) status = '下一手上桌';
+    else if (p.out && info) status = info.pending ? '下一手上桌' : '没有筹码';
+    else if (p.out) status = '离桌';
     else if (won[i]) { status = `赢 ${fmt(won[i])}`; scls = 'win'; }
     else if (done && p.shown && p.handName) status = p.handName;
     else if (turn && S.thinking === i) { status = `${brainName(p.brain)} 思考中…`; scls = 'think'; }
@@ -689,15 +905,17 @@ function renderTable() {
       <div class="hole">${cards}</div>
       <div class="plate"><div class="avatar">${avatarOf(p)}</div>
         <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
-      ${me ? '' : `<div class="tag">${esc(styleName(p))}</div>`}
+      ${me ? '' : `<div class="tag${info && info.kind === 'human' && (!info.online || info.away || info.leaving) ? ' off' : ''}">${esc(info && info.kind === 'human' ? friendTag(info) : styleName(p))}</div>`}
       <div class="status ${scls}${pop[0]}"${pop[1] ? ` style="${pop[1]}"` : ''}>${esc(status)}${hand ? `<span class="hn">${esc(hand)}</span>` : ''}</div>${!L.bet && p.bet > 0 ? `<div class="seat-bet${betIn[0]}"${betIn[1] ? ` style="${betIn[1]}"` : ''}><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>` : ''}</div>`;
     if (L.bet && p.bet > 0) {
       const [bx, by] = L.bet[slot];
       html += `<div class="bet${betIn[0]}" style="left:${bx}%;top:${by}%;${betIn[1]}"><span class="chip" style="--c:${chipColor(p.bet)}"></span>${fmt(p.bet)}</div>`;
     }
   });
-  const [dx, dy] = L.dealer[slots[g.button]];
-  html += `<div class="dealer" style="left:${dx}%;top:${dy}%" title="庄家按钮">D</div>`;
+  if (g.button >= 0) {
+    const [dx, dy] = L.dealer[slots[g.button]];
+    html += `<div class="dealer" style="left:${dx}%;top:${dy}%" title="庄家按钮">D</div>`;
+  }
   seatsEl.innerHTML = html;
 
   const bestBoard = showdown ? new Set(Object.keys(won).flatMap((s) => g.players[s].best5 || [])) : null;
@@ -720,7 +938,7 @@ function renderTable() {
     })
     .join('');
   const pot = E.totalPot(g) - g.players.reduce((a, p) => a + p.bet, 0);
-  $('pot').textContent = done ? '' : `底池 ${fmt(E.totalPot(g))}${pot !== E.totalPot(g) && pot > 0 ? `（已收 ${fmt(pot)}）` : ''}`;
+  $('pot').textContent = done || g.stage === 'idle' ? '' : `底池 ${fmt(E.totalPot(g))}${pot !== E.totalPot(g) && pot > 0 ? `（已收 ${fmt(pot)}）` : ''}`;
   let msg = '';
   if (done && g.results) {
     const wins = Object.entries(g.results.won);
@@ -731,13 +949,18 @@ function renderTable() {
     if (g.results.pots.length > 1) msg += `（含 ${g.results.pots.length - 1} 个边池）`;
     if (!g.results.showdown) msg += '，其他人都弃牌了';
   } else if (S.thinking >= 0) msg = `${g.players[S.thinking].name} 正在想……`;
+  else if (g.stage === 'idle' && S.online) msg = `房间 ${S.online.code} · ${S.online.d?.me.host ? '人齐了就点「开始打牌」' : '等房主开始'}`;
   $('table-msg').textContent = msg;
 }
+
+const friendTag = (info) => (info.leaving ? '要走了' : !info.online ? '断线了' : info.away ? '暂离' : info.host ? '朋友 · 房主' : '朋友');
 
 // ---------- 渲染：操作区 ----------
 function renderActions() {
   const el = $('actions');
   const g = S.game;
+  el.classList.toggle('busy', !!S.online?.busy);
+  if (S.online && onlineActions(el)) return;
   if (!g) {
     el.innerHTML = `<div class="note">选好对手后点「开始对局」。不熟悉规则的话，先去「新手教程」。</div>`;
     return;
@@ -774,7 +997,7 @@ function renderActions() {
   const rec = S.advice && S.settings.assist !== 'off' && !S.lesson ? S.advice.action.type : null;
   const exp = S.lesson ? SCRIPT.steps[S.lesson.step]?.expect?.type : null;
   const mark = (t) => ((rec === t || exp === t) ? ' rec' : '');
-  let h = '';
+  let h = S.online ? `<div class="note turn-note">${turnBar(la.canCheck ? '过牌' : '弃牌')}</div>` : '';
   // 窄屏时助手面板在下面看不到：在按钮上方放一行精简建议
   if (rec) {
     const a = S.advice;
@@ -796,6 +1019,66 @@ function renderActions() {
       <button class="btn raise${mark('raise')}" id="a-raise">${word} <span id="a-raise-v">${fmt(to)}</span>（R）</button></div>`;
   }
   el.innerHTML = h;
+}
+
+// 联机时轮到谁的倒计时条：服务器给的是"还剩多少毫秒"，按收到的时刻换算，和电脑时钟差多少无关
+function turnBar(auto) {
+  const O = S.online;
+  const t = O?.d?.turn;
+  if (!t) return '';
+  const el = performance.now() - O.recvAt;
+  const left = t.left - el;
+  if (left <= 0 || !t.total) return '';
+  const who = t.seat === 0 ? `限时 ${Math.round(t.total / 1000)} 秒，到时自动${auto}` : `限时 ${Math.round(t.total / 1000)} 秒`;
+  return `<span class="limit">${who}<span class="tbar"><i style="animation-duration:${t.total}ms;animation-delay:${Math.round(left - t.total)}ms"></i></span></span>`;
+}
+
+// 联机时操作区除了"轮到你出牌"以外的各种情况；返回 false 表示轮到你了，照常画按钮
+function onlineActions(el) {
+  const O = S.online;
+  const d = O.d;
+  const g = S.game;
+  if (!d || !g) {
+    el.innerHTML = `<div class="note">${O.token ? '正在连接房间……' : '起个昵称，坐下就能开始。'}</div>`;
+    return true;
+  }
+  const me = g.players[0];
+  const broke = me.chips <= 0 && !d.me.pending && (me.out || g.stage === 'complete' || g.stage === 'idle');
+  const rebuy = broke ? `<button class="btn primary" id="on-rebuy">补码 ${fmt(d.settings.chips)}</button>` : '';
+  const conn = O.net === 'retry' ? '<span class="limit">和房主的连接断了，正在重连……</span>' : '';
+  if (d.phase === 'lobby') {
+    const n = d.seats.filter((x) => x.kind !== 'open').length;
+    el.innerHTML = `<div class="note">${d.me.host ? `现在 ${n} 人在座（含机器人）。朋友进来后点「开始打牌」；空着的座位之后也能有人加入。` : '已经坐下了，等房主开始。'}${conn}</div>${d.me.host ? `<button class="btn primary" id="on-start"${n < 2 ? ' disabled' : ''}>开始打牌</button>` : ''}`;
+    return true;
+  }
+  if (d.waiting) {
+    el.innerHTML = `<div class="note">${d.waiting === 'offline' ? '桌上的真人都断线了，有人回来就接着发牌。' : broke ? '你的筹码输光了。补码后接着打。' : '有筹码的真人不够，等有人补码或加入……'}${conn}</div>${rebuy}`;
+    return true;
+  }
+  if (d.me.away) {
+    el.innerHTML = `<div class="note">你连续两次超时，被标成暂离：轮到你时会自动过牌或弃牌。${conn}</div><button class="btn primary" id="on-back">我回来了</button>`;
+    return true;
+  }
+  if (g.stage === 'complete') {
+    const delta = g.results?.won?.[0] || 0;
+    const mine = S.history[S.history.length - 1]?.handNo === g.handNo;
+    const why = showdownNotes(g, nameOf, 0);
+    // 进度条按这手第一次收到"结束"时算起，中途有别的更新（有人补码）也不会跳回满格
+    const now = performance.now();
+    const bar = O.nextEnd > now ? `<span class="limit">下一手马上开始<span class="tbar"><i style="animation-duration:${Math.round(O.nextEnd - O.nextStart)}ms;animation-delay:${Math.round(O.nextStart - now)}ms"></i></span></span>` : '';
+    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}${broke ? '你的筹码输光了，补码后下一手接着打。' : ''}${why.length ? `<span class="why">${why.map(esc).join('<br>')}</span>` : ''}${bar}${conn}</div>
+      ${rebuy}${mine ? '<button class="btn ghost" data-rvopen="hand">复盘这手</button>' : ''}`;
+    return true;
+  }
+  const dealing = performance.now() < until();
+  if (me.out || dealing || g.roundOver || g.toAct !== 0) {
+    const p = g.players[g.toAct];
+    const who = me.out ? (d.me.pending ? '补码已登记，下一手上桌。' : '你这手没有上桌。') : dealing || g.roundOver || !p ? '发牌中…' : `等待 ${p.name} 行动…`;
+    const bar = !me.out && !dealing && !g.roundOver && d.turn && d.turn.seat !== 0 ? turnBar() : '';
+    el.innerHTML = `<div class="note">${esc(who)}${bar}${conn}</div>${me.out ? rebuy : ''}`;
+    return true;
+  }
+  return false;
 }
 
 function presetAmount(v) {
@@ -848,7 +1131,8 @@ function renderAssist() {
   let body = '';
   const g = S.game;
   const myTurn = g && g.stage !== 'complete' && g.toAct === 0 && !g.roundOver;
-  if (mode === 'off') body = `<p class="muted">助手已关闭。</p>`;
+  if (!assistAllowed()) body = `<p class="muted">房主没有开助手：轮到你时不给建议。每手结束后照样可以复盘。</p>`;
+  else if (mode === 'off') body = `<p class="muted">助手已关闭。</p>`;
   else if (!g) body = `<p class="muted">轮到你时，助手会根据你的牌、位置和对手的动作，估算胜率和底池赔率，并说明理由。</p>`;
   else if (!myTurn) body = `<p class="muted">轮到你时给出建议。</p>`;
   else if (!S.advice && mode === 'ask' && !S.adviceAsked) body = `<p class="muted">先自己想一想，再看助手怎么说。</p><button class="btn ghost" id="as-show">看建议（H）</button>`;
@@ -878,6 +1162,7 @@ function renderAssist() {
 function renderLog() {
   const g = S.game;
   if (!g) { $('log').innerHTML = '<li class="muted">还没开始。</li>'; $('notes').innerHTML = ''; return; }
+  if (!g.handNo) { $('log').innerHTML = '<li class="muted">还没开始。</li>'; $('notes').innerHTML = ''; return; }
   const lines = logLines(E.viewFor(g, 0), nameOf);
   $('log').innerHTML = `<li class="muted">第 ${g.handNo} 手 · 盲注 ${g.sb}/${g.bb}</li>` + lines.map((l) => `<li class="${l.kind}">${esc(l.text)}</li>`).join('');
   $('log').scrollTop = 1e6;
@@ -919,8 +1204,51 @@ function reviewHtml() {
 }
 
 // ---------- 渲染：开局设置 ----------
+const ROOM_SEATS = [['', '空座'], ['friend', '朋友'], ['random', '随机机器人'], ['tag', '稳健型机器人'], ['lag', '激进型机器人'], ['station', '跟注站机器人'], ['rock', '紧弱型机器人'], ['pro', '均衡型机器人']];
+
+// 联机：朋友打开邀请链接后，先起个昵称
+function joinDialog() {
+  const O = S.online;
+  return `<div class="dialog" role="dialog" aria-label="加入房间"><h2>加入房间 <span class="room-code">${esc(O.code)}</span></h2>
+    <p class="muted">起个昵称就能坐下。牌由房主的电脑来发，你只看得到自己的底牌；每一步限时，超时会自动过牌或弃牌。</p>
+    <label class="field">昵称<input id="on-name" maxlength="12" autocomplete="nickname" value="${esc(S.settings.room.name || '')}" placeholder="最多 12 个字"></label>
+    ${O.err ? `<p class="err">${esc(O.err)}</p>` : ''}
+    <div class="big-start"><button class="btn primary" id="on-join"${O.busy ? ' disabled' : ''}>${O.busy ? '正在加入…' : '坐下'}</button><button class="btn ghost" id="on-quit">不加入了</button></div></div>`;
+}
+
+// 联机：房主开房间
+function roomDialog() {
+  const c = S.settings.room;
+  const open = onlineMode() === 'host-open';
+  const rows = c.seats
+    .map((v, i) => `<div class="seat-row room-row"><span class="muted">${i + 2} 号座</span><select data-oseat="${i}" aria-label="第 ${i + 2} 个座位">${ROOM_SEATS.map(([k, t]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${t}${STYLES[k] ? ' · ' + STYLES[k].desc : ''}</option>`).join('')}</select></div>`)
+    .join('');
+  return `<div class="dialog" role="dialog" aria-label="开联机房间"><h2>开联机房间</h2>
+    <p class="muted">你坐 1 号座，这台电脑当房主：洗牌、发牌、替机器人出牌都在这里，每个人只收到自己的底牌。其他座位留给朋友，或者放机器人。朋友打开邀请地址、起个昵称就能坐下。</p>
+    ${open ? '' : '<p class="err">现在的服务器只接受这台电脑，朋友连不进来。要和别人打，关掉服务器，用 <code>npm run host</code> 重新启动。</p>'}
+    <label class="field">你的昵称<input id="on-name" maxlength="12" value="${esc(c.name || '')}" placeholder="房主"></label>
+    <div class="seat-rows">${rows}</div>
+    <div class="fields">
+      <label class="field">起始筹码<select id="on-chips">${[[1000, '50 个大盲（1,000）'], [2000, '100 个大盲（2,000）'], [4000, '200 个大盲（4,000）']].map(([v, t]) => `<option value="${v}" ${c.chips === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label class="field">每一步限时<select id="on-turn">${[20, 30, 60].map((v) => `<option value="${v}" ${c.turn === v ? 'selected' : ''}>${v} 秒</option>`).join('')}</select></label>
+    </div>
+    <label class="switch"><input type="checkbox" id="on-assist" ${c.assist ? 'checked' : ''}> 允许用助手（轮到自己时看胜率和建议）</label>
+    <p class="muted">这是现金桌：输光了可以补码接着打，输光的机器人自动补码。每手结束后照样能复盘。</p>
+    <div class="big-start"><button class="btn primary" id="on-create">创建房间</button><button class="btn ghost" id="on-cancel">取消</button></div></div>`;
+}
+
 function renderOverlay() {
   const ov = $('overlay');
+  if (S.online) {
+    ov.hidden = !!S.online.token;
+    if (!ov.hidden) ov.innerHTML = joinDialog();
+    return;
+  }
+  if (S.setup === 'online') {
+    ov.hidden = false;
+    ov.innerHTML = roomDialog();
+    return;
+  }
   if (!(S.setup || !S.game)) { ov.hidden = true; return; }
   ov.hidden = false;
   const seats = S.settings.seats;
@@ -953,7 +1281,8 @@ function renderOverlay() {
     </div>
     ${anyModel ? `<label class="switch"><input type="checkbox" id="set-save" ${S.settings.saveFolded ? 'checked' : ''}> 我弃牌后，模型座位改由规则代打（省调用次数）</label>
       <p class="muted">模型座位每轮到它就调用一次：网页内置 Claude 用的是你自己的 Claude 用量，服务器上的模型用的是你配置的 API key。每一步最多等 ${LIMIT_S} 秒，超时或出错都不重试，这一步直接由规则代打；连续 ${SLOW_STRIKES} 次超时，这一局里改由规则代打。思考时可以点"跳过"。</p>` : ''}
-    <div class="big-start"><button class="btn primary" id="set-start">开始对局</button>${S.game ? '<button class="btn ghost" id="set-cancel">取消</button>' : ''}</div></div>`;
+    <div class="big-start"><button class="btn primary" id="set-start">开始对局</button>${S.game ? '<button class="btn ghost" id="set-cancel">取消</button>' : ''}</div>
+    ${onlineMode()?.startsWith('host') ? '<p class="online-entry">想和朋友一起打？<button class="btn ghost small" id="set-online">开联机房间</button></p>' : ''}</div>`;
 }
 
 // ---------- 渲染：教程 ----------
@@ -977,6 +1306,7 @@ function renderLearnList() {
 
 function render() {
   if (S.view === 'play') {
+    renderRoom();
     renderTable();
     renderActions();
     renderAssist();
@@ -1003,7 +1333,7 @@ function bind() {
   $('tab-learn').onclick = () => setView('learn');
   $('tab-stats').onclick = () => setView('stats');
   $('view-stats').addEventListener('click', onStatsClick);
-  $('tab-play').onclick = () => { if (S.lesson && S.lesson.done) { S.lesson = null; S.game = null; } setView('play'); };
+  $('tab-play').onclick = () => { if (S.lesson && S.lesson.done && !S.online) { S.lesson = null; S.game = null; } setView('play'); };
   $('lesson-list').addEventListener('click', (e) => {
     const b = e.target.closest('[data-lesson]');
     if (!b) return;
@@ -1018,6 +1348,7 @@ function bind() {
     if (!t) return;
     const id = t.id;
     if (t.dataset.rvopen) openReview(t.dataset.rvopen);
+    else if (t.dataset.copy) navigator.clipboard.writeText(t.dataset.copy).then(() => toast('邀请地址已复制'), () => toast('复制失败，请手动选中复制'));
     else if (id === 'a-fold') humanAct({ type: 'fold' });
     else if (id === 'a-check') humanAct({ type: 'check' });
     else if (id === 'a-call') humanAct({ type: 'call' });
@@ -1039,9 +1370,24 @@ function bind() {
       store.set('settings', S.settings);
       newGame();
     } else if (id === 'set-cancel') { S.setup = false; render(); }
+    else if (id === 'set-online') { S.setup = 'online'; render(); }
+    else if (id === 'on-cancel') { S.setup = true; render(); }
+    else if (id === 'on-create') createRoom();
+    else if (id === 'on-join') joinRoom();
+    else if (id === 'on-quit') endOnline();
+    else if (id === 'on-start') roomCmd('start');
+    else if (id === 'on-rebuy') roomCmd('rebuy');
+    else if (id === 'on-back') roomCmd('back');
+    else if (id === 'on-leave' || id === 'on-close') { S.online.confirm = true; render(); }
+    else if (id === 'on-quit-no') { S.online.confirm = false; render(); }
+    else if (id === 'on-leave-yes') roomCmd('leave');
+    else if (id === 'on-close-yes') roomCmd('close');
   });
+  $('view-play').addEventListener('focusin', (e) => { if (e.target.classList.contains('room-link')) e.target.select(); });
+  $('view-play').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'on-name') (S.online ? joinRoom : createRoom)(); });
   $('view-play').addEventListener('input', (e) => {
-    if (e.target.id === 'a-range') setRaise(e.target.value);
+    if (e.target.id === 'on-name') { S.settings.room.name = e.target.value; store.set('settings', S.settings); }
+    else if (e.target.id === 'a-range') setRaise(e.target.value);
     else if (e.target.id === 'a-amt') setRaise(e.target.value);
   });
   $('view-play').addEventListener('change', (e) => {
@@ -1053,6 +1399,10 @@ function bind() {
     else if (t.id === 'set-chips') S.settings.chips = +t.value;
     else if (t.id === 'set-assist') S.settings.assist = t.value;
     else if (t.id === 'set-tier') S.settings.tier = t.value;
+    else if (t.dataset.oseat != null) S.settings.room.seats[+t.dataset.oseat] = t.value;
+    else if (t.id === 'on-chips') S.settings.room.chips = +t.value;
+    else if (t.id === 'on-turn') S.settings.room.turn = +t.value;
+    else if (t.id === 'on-assist') S.settings.room.assist = t.checked;
     else if (t.id === 'as-mode') {
       S.settings.assist = t.value;
       store.set('settings', S.settings);
@@ -1073,7 +1423,7 @@ function bind() {
     if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) return;
     const k = e.key.toLowerCase();
     const g = S.game;
-    if (k === 'n') return nextHand();
+    if (k === 'n') return S.online ? undefined : nextHand();
     if (k === 'm') return toggleSound();
     if (!g || g.toAct !== 0 || g.roundOver) return;
     const la = E.legalActions(g);
@@ -1234,11 +1584,12 @@ function start(data = {}) {
     S.view = store.get('view', Object.keys(S.progress).length ? 'play' : 'learn');
   }
   S.settings.seats = migrateSeats(S.settings.seats);
+  S.settings.room = { name: '', seats: ['friend', 'friend', 'tag', '', ''], chips: 2000, turn: 30, assist: true, ...(S.settings.room || {}) };
   while (S.settings.seats.length < 5) S.settings.seats.push({ style: '', brain: 'rule' });
   // 复盘记录里的完整视图只留在内存里（给模型讲解用），快照里去掉，省空间
   const lite = (h) => h && { ...h, decisions: h.decisions.map(({ view, ...d }) => d) };
   window.claude?.hot?.snapshot?.(() => ({
-    v: 1, view: S.view, settings: S.settings, game: S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats, gmeta: S.gmeta, habits: S.habits,
+    v: 1, view: S.view, settings: S.settings, game: S.online ? null : S.game, lesson: S.lesson, lessonId: S.lessonId, over: S.over, stats: S.stats, gmeta: S.gmeta, habits: S.habits,
     history: S.history.map(lite), hand: lite(S.hand),
   }));
   bind();
@@ -1256,11 +1607,15 @@ function start(data = {}) {
   }
   setView(S.view);
   // 先知道哪些模型能用，再让恢复的牌局继续（否则第一步会被规则代打）
+  // 联机邀请链接：?room=房间号
+  const code = onlineMode() && new URLSearchParams(location.search).get('room');
+  if (code && /^[A-Za-z0-9]{6}$/.test(code)) enterRoom(code.toUpperCase());
   Promise.all([
     getSample().then((s) => { S.sample = s; }),
     getServerBrains().then((b) => { S.brains = b; }),
   ]).then(() => {
-    if (S.game) step();
+    if (S.online) render();
+    else if (S.game) step();
     else if (S.view === 'play') render();
   });
 }

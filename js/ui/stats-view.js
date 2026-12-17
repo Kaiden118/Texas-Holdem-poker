@@ -112,9 +112,9 @@ export function statsHTML(s, { where, warn, offline, lessons }) {
     : '';
 
   const games = s.games.slice(0, 30).map((g, i) => {
-    const opps = g.opps.map((o) => `${esc(o.name)}<small>（${esc(STYLE_NAME(o.style))}${o.brain && o.brain !== 'rule' ? ' · 模型' : ''}）</small>`).join('、') || '—';
-    const res = g.result === 'win' ? '<span class="tag up">赢</span>' : g.result === 'lose' ? '<span class="tag down">输</span>' : '<span class="tag">没打完</span>';
-    return `<tr><td class="st-when">${when(g.t0)}${g.mode === 'practice' ? '<small>教程练习</small>' : ''}</td><td class="st-opps">${opps}</td><td class="num" data-l="手数">${g.hands}</td><td class="st-res">${res}</td>
+    const opps = g.opps.map((o) => `${esc(o.name)}<small>（${o.brain === 'human' ? '朋友' : esc(STYLE_NAME(o.style)) + (o.brain && o.brain !== 'rule' ? ' · 模型' : '')}）</small>`).join('、') || '—';
+    const res = g.result === 'win' ? '<span class="tag up">赢</span>' : g.result === 'lose' ? '<span class="tag down">输</span>' : g.mode === 'online' ? '<span class="tag">现金桌</span>' : '<span class="tag">没打完</span>';
+    return `<tr><td class="st-when">${when(g.t0)}${g.mode === 'practice' ? '<small>教程练习</small>' : g.mode === 'online' ? '<small>联机</small>' : ''}</td><td class="st-opps">${opps}</td><td class="num" data-l="手数">${g.hands}</td><td class="st-res">${res}</td>
       <td class="num" data-l="输赢">${sbb(g.netBB)}</td><td class="num" data-l="准确率">${g.acc == null ? '—' : Math.round(g.acc) + '%'}</td></tr>`;
   }).join('');
   const gameTable = `<section class="card-panel st-card st-wide"><header><h2>最近的对局</h2>${s.games.length > 30 ? `<span class="st-sub">共 ${s.games.length} 局，显示最近 30 局</span>` : ''}</header>

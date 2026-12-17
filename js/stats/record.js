@@ -5,7 +5,7 @@ import { positions } from '../ai/ranges.js';
 export const STYLE_KEYS = ['pro', 'tag', 'lag', 'station', 'rock'];
 export const POS_KEYS = ['BTN', 'CO', 'HJ', 'UTG', 'SB', 'BB'];
 const RESULTS = ['win', 'lose'];
-const MODES = ['play', 'practice'];
+const MODES = ['play', 'practice', 'online'];
 
 export function newGameId(now = Date.now()) {
   return now.toString(36) + '-' + Math.random().toString(36).slice(2, 8);
@@ -22,7 +22,7 @@ export function gameMeta(g, { id, t0, mode = 'play', result = null, t = Date.now
     chips: g.players[0].chips + g.players[0].committed, // 只用来显示，不参与计算
     result,
     revealed: !!g.revealed || !!result,
-    opps: g.players.slice(1).map((p) => ({ name: p.name, style: p.style, secret: !!p.secret, brain: p.brain || 'rule' })),
+    opps: g.players.slice(1).filter((p) => p.kind !== 'open').map((p) => ({ name: p.name, style: p.style, secret: !!p.secret, brain: p.brain || 'rule' })), // 联机的空座不算对手；真人朋友的 brain 是 'human'
   };
 }
 

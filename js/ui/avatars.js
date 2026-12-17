@@ -47,12 +47,17 @@ const AVATARS = {
   anon: (c = '#5f6f76') => `<rect width="64" height="64" fill="#3a2c31"/>${body(c, '#00000040')}
     <circle cx="32" cy="29" r="14" fill="${c}"/><circle cx="32" cy="29" r="14" fill="#00000026"/>
     <text x="32" y="35.5" text-anchor="middle" font-size="18" font-weight="800" fill="#f4ede1" font-family="sans-serif">?</text>`,
+  // 联机的朋友：彩色底 + 昵称的第一个字
+  friend: (c = '#3b6ea5', label = '友') => `<rect width="64" height="64" fill="${c}"/><path d="M8 64c2-13 12-18 24-18s22 5 24 18z" fill="#00000040"/>
+    <circle cx="32" cy="30" r="14" fill="#00000040"/><text x="32" y="36" text-anchor="middle" font-size="16" font-weight="700" fill="#f4ede1" font-family="sans-serif">${xml(label)}</text>`,
   // 你
   human: () => `<rect width="64" height="64" fill="#34c6b8"/><path d="M8 64c2-13 12-18 24-18s22 5 24 18z" fill="#0f6f67"/>
     <circle cx="32" cy="30" r="14" fill="#0f6f67"/><text x="32" y="36" text-anchor="middle" font-size="16" font-weight="700" fill="#f4ede1" font-family="sans-serif">你</text>`,
 };
 
-export function avatar(kind, color) {
+const xml = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+export function avatar(kind, color, label) {
   const f = AVATARS[kind] || AVATARS.pro;
-  return `<svg viewBox="0 0 64 64" aria-hidden="true">${f(color)}</svg>`;
+  return `<svg viewBox="0 0 64 64" aria-hidden="true">${f(color, label)}</svg>`;
 }
