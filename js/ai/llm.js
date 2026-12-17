@@ -117,14 +117,13 @@ ${text}
 现在轮到你。可选动作：${legalText(la)}。
 
 只回答一个 JSON 对象，不要其他文字，格式：
-{"action": "fold|check|call|raise", "amount": 数字（只有 raise 需要）, "say": "一句不超过 20 个字的中文牌桌台词，不要透露你的底牌", "why": "一句话说明理由（摊牌后才会给对手看）"}`;
+{"action": "fold|check|call|raise", "amount": 数字（只有 raise 需要）, "why": "一句话说明理由（摊牌后才会给对手看）"}`;
 }
 
 function clean(v) {
   if (!v || typeof v !== 'object') throw { code: 'invalid_json' };
   return {
     action: { type: String(v.action || '').toLowerCase(), amount: Number(v.amount) },
-    say: typeof v.say === 'string' ? v.say.slice(0, 40) : '',
     why: typeof v.why === 'string' ? v.why.slice(0, 200) : '',
   };
 }
@@ -147,7 +146,7 @@ export function timeLimit(run, { signal, ms = THINK_LIMIT_MS } = {}) {
   });
 }
 
-// brain: 'page-claude' 或 'srv:<id>'。返回 { action, say, why }；失败时抛出 { code }
+// brain: 'page-claude' 或 'srv:<id>'。返回 { action, why }（模型多给的字段一律不用）；失败时抛出 { code }
 export function brainDecide(brain, view, { signal, tier = 'quick', ms } = {}) {
   return timeLimit((sig) => decideOnce(brain, view, sig, tier), { signal, ms });
 }
@@ -163,14 +162,6 @@ async function decideOnce(brain, view, signal, tier) {
     return clean(j);
   }
   throw { code: 'unknown_brain' };
-}
-
-// 开局时（用户点击"开始"）让网页内置 Claude 打个招呼：顺便触发授权弹窗
-export async function llmGreeting() {
-  const sample = await getSample();
-  if (!sample) throw { code: 'unavailable' };
-  const { text } = await sample('你作为一名牌手刚坐上一张德州扑克练习桌（虚拟筹码）。用一句不超过 18 个字的中文和大家打招呼，只输出这句话。', { modelTier: 'quick' });
-  return text.trim().slice(0, 40);
 }
 
 function explainPrompt(view, advice) {

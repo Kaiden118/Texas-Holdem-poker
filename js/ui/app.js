@@ -3,7 +3,7 @@ import * as E from '../engine/game.js';
 import { rankOf, suitOf, SUITS, SUIT_SYMBOL, RANK_LABEL } from '../engine/cards.js';
 import { decide, STYLES, actionLabel } from '../ai/strategy.js';
 import { prepare, grade as gradeStep, handVerdict } from '../ai/review.js';
-import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal, THINK_LIMIT_MS } from '../ai/llm.js';
+import { brainDecide, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal, THINK_LIMIT_MS } from '../ai/llm.js';
 import { logLines, showdownNotes } from '../ai/describe.js';
 import { makeFx } from './fx.js';
 import { makeSound } from './sound.js';
@@ -70,7 +70,6 @@ const S = {
   gmeta: null, // 这一局的战绩编号和开局时间 { id, t0 }
   lesson: null, // 教程牌局：{ id, step, bot: {preflop:0,...}, msg, shake }
   notes: [],
-  says: {},
   over: null,
   setup: false,
   advice: null,
@@ -80,7 +79,6 @@ const S = {
   thinking: -1,
   llmCtrl: null,
   thinkAt: 0, // 模型这一步开始计时的时刻
-  greeting: null, // 网页内置 Claude 开局打招呼（第一次调用会弹授权）
   off: {}, // 这一局里出过致命错误、停用的大脑
   slow: {}, // 每个大脑连续超时的次数
   sample: null,
@@ -152,6 +150,10 @@ function step() {
   schedule(() => botAct(g.toAct), busy + 800 + Math.random() * 700); // 机器人想 0.8 到 1.5 秒，“轮到谁”的框看得清
 }
 
+// 网页内置 Claude 这个页面里是否已经调用过（第一次可能先弹授权，限时放宽）
+let claudeAsked = false;
+const FIRST_CALL_MS = 60000;
+
 async function botAct(seat) {
   const g = S.game;
   if (!g || g.toAct !== seat) return;
@@ -159,7 +161,6 @@ async function botAct(seat) {
   const hand = g.handNo;
   const view = E.viewFor(g, seat);
   let res = null;
-  let say = '';
   if (S.lesson) {
     const list = SCRIPT.bot[g.stage] || [];
     const i = S.lesson.bot[g.stage] || 0;
@@ -168,21 +169,18 @@ async function botAct(seat) {
     const ctrl = new AbortController();
     S.thinking = seat;
     S.llmCtrl = ctrl;
-    S.thinkAt = 0;
+    // 网页内置 Claude 在这个页面的第一次调用可能先弹授权：这一次不显示倒计时、最多等 60 秒，免得用户还在看弹窗就超时
+    const first = p.brain === 'page-claude' && !claudeAsked;
+    S.thinkAt = first ? 0 : performance.now();
     render();
-    // 授权弹窗出在网页内置 Claude 的第一次调用（开局打招呼）上：等它结束再开始计时，免得用户还在看弹窗就超时
-    if (p.brain === 'page-claude' && S.greeting) await Promise.race([S.greeting, new Promise((r) => ctrl.signal.addEventListener('abort', r, { once: true }))]);
-    if (S.game === g && g.handNo === hand && g.toAct === seat && brainUsable(p.brain)) {
-      S.thinkAt = performance.now();
-      render();
-      try {
-        const r = await brainDecide(p.brain, view, { signal: ctrl.signal, tier: S.settings.tier });
-        res = { action: r.action, reasons: r.why ? [r.why] : [], src: 'llm', by: brainName(p.brain) };
-        say = r.say;
-        S.slow[p.brain] = 0;
-      } catch (e) {
-        onBrainError(p.brain, e);
-      }
+    try {
+      const r = await brainDecide(p.brain, view, { signal: ctrl.signal, tier: S.settings.tier, ms: first ? FIRST_CALL_MS : undefined });
+      res = { action: r.action, reasons: r.why ? [r.why] : [], src: 'llm', by: brainName(p.brain) };
+      S.slow[p.brain] = 0;
+      if (first) claudeAsked = true;
+    } catch (e) {
+      if (first && e?.code !== 'cancelled') claudeAsked = true; // 跳过的那次可能还没授权，下次仍按第一次算
+      onBrainError(p.brain, e);
     }
     if (S.llmCtrl === ctrl) {
       S.thinking = -1;
@@ -199,7 +197,6 @@ async function botAct(seat) {
   const action = E.normalizeAction(g, res.action);
   const label = actionLabel(action, la);
   S.notes.push({ seat, stage: g.stage, label, reasons: res.reasons, src: res.src, by: res.by });
-  if (say) setSay(seat, say);
   E.applyAction(g, seat, action);
   step();
 }
@@ -217,11 +214,6 @@ function onBrainError(brain, e) {
     S.off[brain] = code;
     toast(`${name}：${ERROR_TEXT[code] || e.message || '暂时不可用'}。这一局里它的座位改由规则代打。`);
   } else toast(`${name} 这一步没给出有效答复（${ERROR_TEXT[code] || code}），由规则代打`);
-}
-
-function setSay(seat, text) {
-  S.says[seat] = { text, until: Date.now() + 4500 };
-  setTimeout(render, 4600);
 }
 
 function prepareHumanTurn() {
@@ -381,7 +373,6 @@ function nextHand() {
   const g = S.game;
   if (!g || g.stage !== 'complete' || S.over) return;
   S.notes = [];
-  S.says = {};
   S.claudeText = '';
   E.startHand(g);
   startDealt();
@@ -414,12 +405,9 @@ function newGame(seats = S.settings.seats) {
   S.over = null;
   S.setup = false;
   S.notes = [];
-  S.says = {};
   S.game = E.createGame({ players, sb: 10, bb: 20 });
   S.gmeta = { id: newGameId(), t0: Date.now() };
   E.startHand(S.game, { button: Math.floor(Math.random() * players.length) });
-  const cl = players.findIndex((p) => p.brain === 'page-claude');
-  S.greeting = cl > 0 && brainUsable('page-claude') ? llmGreeting().then((t) => setSay(cl, t)).catch((e) => onBrainError('page-claude', e)) : null;
   setView('play');
   startDealt();
 }
@@ -428,7 +416,6 @@ function startLessonHand() {
   S.over = null;
   S.setup = false;
   S.notes = [];
-  S.says = {};
   S.game = E.createGame({ players: SCRIPT.players, sb: 10, bb: 20, seed: 1 });
   E.startHand(S.game, { button: SCRIPT.button, rig: SCRIPT.rig });
   S.lesson = { id: SCRIPT.lessonId, step: 0, bot: {}, msg: '', done: false };
@@ -682,10 +669,8 @@ function renderTable() {
     const hand = done && won[i] && p.shown && p.handName ? p.handName : '';
     const pop = live(F.marks['pop' + i], POP_MS, 'pop');
     const betIn = live(F.marks['bet' + i], BET_IN_MS, 'in');
-    const side = x > 70 ? ' r' : x < 30 ? ' l' : '';
-    const say = S.says[i] && S.says[i].until > Date.now() ? `<div class="say${side}">“${esc(S.says[i].text)}”</div>` : '';
     html += `<div class="${cls}" style="left:${x}%;top:${y}%${turn ? ';--tp:' + Math.round(-(now % 1600)) + 'ms' : ''}">
-      ${say}<div class="hole">${cards}</div>
+      <div class="hole">${cards}</div>
       <div class="plate"><div class="avatar">${avatarOf(p)}</div>
         <div class="info"><b>${esc(me ? '你' : p.name)}</b><span>${fmt(p.chips)}</span></div></div>
       ${me ? '' : `<div class="tag">${esc(styleName(p))}</div>`}

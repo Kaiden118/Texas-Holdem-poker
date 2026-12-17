@@ -66,7 +66,7 @@ test('四种接口都能拿到动作', async () => {
   const t = await setup();
   try {
     let r = await t.post('/api/act', { brainId: 'gpt', prompt: 'P1' });
-    assert.deepEqual(r.json, { action: 'raise', amount: 60, say: '来吧', why: '位置好' });
+    assert.deepEqual(r.json, { action: 'raise', amount: 60, why: '位置好' });
     const chat = t.up.seen.find((s) => s.url === '/v1/chat/completions');
     assert.equal(chat.body.model, 'm-chat');
     assert.equal(chat.body.messages[0].content, 'P1');

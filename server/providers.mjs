@@ -111,7 +111,6 @@ function cleanDecision(v) {
   return {
     action,
     amount: Number(v.amount),
-    say: typeof v.say === 'string' ? v.say.slice(0, 40) : '',
     why: typeof v.why === 'string' ? v.why.slice(0, 300) : '',
   };
 }

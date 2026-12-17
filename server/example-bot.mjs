@@ -3,7 +3,7 @@
 // 牌桌每次轮到它，会 POST：{ protocol: "holdem-practice/1", view, legal }
 //   view  —— 这个座位能看到的全部信息（别人的底牌是 null），结构同 js/engine/game.js 的 viewFor
 //   legal —— 合法动作：{ toCall, canCheck, canCall, callAmount, canRaise, minTo, maxTo, pot, ... }
-// 它要回：{ action: "fold"|"check"|"call"|"raise", amount: 加注到的总额（raise 才要）, say?: 台词, why?: 理由 }
+// 它要回：{ action: "fold"|"check"|"call"|"raise", amount: 加注到的总额（raise 才要）, why?: 理由 }
 // 想接现成的扑克 AI（CFR、强化学习模型等），就在这里把 view 转成它的输入格式、把它的输出转回来。
 import http from 'node:http';
 import { decide } from '../js/ai/strategy.js';
