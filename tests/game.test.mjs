@@ -238,3 +238,53 @@ test('随机座位：风格只有自己看得到，揭晓后才公开；助手�
   assert.notEqual(before, after, '风格一旦可见，估计就会变：说明隐藏确实起作用');
   assert.equal(viewFor(g, 0).players[1].style, 'station', '揭晓后可见');
 });
+
+test('摊牌说明：同一对比踢脚、平分、边池，没摊牌就不说明', async () => {
+  const { showdownNotes, logLines } = await import('../js/ai/describe.js');
+  // 都是一对 A，踢脚 K 对 Q
+  let g = mk([1000, 1000]);
+  startHand(g, { button: 0, rig: { holes: { 0: ['As', 'Kd'], 1: ['Ah', 'Qc'] }, board: ['Ac', '9d', '7h', '4s', '2c'] } });
+  act(g, 'call');
+  act(g, 'check');
+  runOut(g);
+  assert.deepEqual(showdownNotes(g), ['P0和P1都是「一对 A」，就比剩下的 3 张（踢脚）：P0 K、9、7，P1 Q、9、7。最大的一张 K 比 Q 大，所以P0赢。']);
+  const lines = logLines(viewFor(g, 1));
+  assert.equal(lines.at(-1).kind, 'why');
+  assert.match(lines.at(-1).text, /所以P0赢/);
+
+  // 公共牌是皇家同花顺：平分
+  g = mk([1000, 1000, 1000], { sb: 5, bb: 10 });
+  startHand(g, { button: 0, rig: { holes: { 0: ['2c', '3d'], 1: ['4c', '5d'], 2: ['6c', '7d'] }, board: ['As', 'Ks', 'Qs', 'Js', 'Ts'] } });
+  act(g, 'fold');
+  act(g, 'call');
+  act(g, 'check');
+  runOut(g);
+  assert.deepEqual(showdownNotes(g), ['P1和P2都是「皇家同花顺」，各自最好的 5 张点数完全一样，花色不分大小，平分。']);
+
+  // 三人全下：主池 AA 赢 KK，边池 KK 赢 QQ
+  g = mk([100, 300, 600]);
+  startHand(g, { button: 0, rig: { holes: { 0: ['As', 'Ah'], 1: ['Ks', 'Kh'], 2: ['Qs', 'Qh'] }, board: ['2c', '7d', '9h', '3s', '4c'] } });
+  act(g, 'raise', 100);
+  act(g, 'raise', 300);
+  act(g, 'call');
+  runOut(g);
+  assert.deepEqual(showdownNotes(g, (s) => (s === 0 ? '你' : 'P' + s)), [
+    '主池：你和P1都是一对，比对子：你 A，P1 K，A 比 K 大，所以你赢。',
+    '边池 1：P1和P2都是一对，比对子：P1 K，P2 Q，K 比 Q 大，所以P1赢。',
+  ]);
+
+  // 你（P2）也在主池里但没赢：主池拿赢家和你比，而不是和第二名比
+  assert.deepEqual(showdownNotes(g, (s) => (s === 2 ? '你' : 'P' + s), 2), [
+    '主池：P0和你都是一对，比对子：P0 A，你 Q，A 比 Q 大，所以P0赢。',
+    '边池 1：P1和你都是一对，比对子：P1 K，你 Q，K 比 Q 大，所以P1赢。',
+  ]);
+  // 牌局记录用看记录的人的视角
+  assert.match(logLines(viewFor(g, 2)).filter((l) => l.kind === 'why')[0].text, /^主池：P0和P2都是一对/);
+
+  // 其他人都弃牌：没有摊牌，没有说明
+  g = mk([1000, 1000]);
+  startHand(g, { button: 0 });
+  act(g, 'fold');
+  assert.equal(g.stage, 'complete');
+  assert.deepEqual(showdownNotes(g), []);
+});

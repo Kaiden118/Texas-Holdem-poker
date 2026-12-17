@@ -111,15 +111,17 @@ const ORDER = [
 const WHEEL_NOTE = 'A-2-3-4-5 里 A 当 1 用，是最小的顺子。';
 
 // 两手牌（分数 sa、sb）谁大、为什么，给新手看的一句话解释
-export function compareWhy(sa, sb) {
+// 小测验用默认的“左边/右边……大”；摊牌时传入名字：{ a: '阿杰', b: '你', both: '阿杰和你', verb: '赢', five: '各自最好的 5 张' }
+export function compareWhy(sa, sb, o = {}) {
+  const A = o.a ?? '左边', B = o.b ?? '右边', both = o.both ?? '两手', V = o.verb ?? '大', five = o.five ?? '5 张的';
   const ca = categoryOf(sa), cb = categoryOf(sb);
   const da = `「${describeScore(sa)}」`, db = `「${describeScore(sb)}」`;
   const wheel = ca === 4 || ca === 8 ? [sa, sb].some((s) => digit(s, 4) === 3) : false;
-  if (sa === sb) return `两手都是${da}，5 张的点数完全一样，花色不分大小，平分。`;
-  const side = sa > sb ? '左边' : '右边';
+  if (sa === sb) return `${both}都是${da}，${five}点数完全一样，花色不分大小，平分。`;
+  const side = sa > sb ? A : B;
   if (ca !== cb) {
     const [hi, lo] = ca > cb ? [ca, cb] : [cb, ca];
-    return `左边是${da}，右边是${db}。${CATEGORY_NAMES[hi]}比${CATEGORY_NAMES[lo]}大，所以${side}大。`;
+    return `${A}是${da}，${B}是${db}。${CATEGORY_NAMES[hi]}比${CATEGORY_NAMES[lo]}大，所以${side}${V}。`;
   }
   const name = CATEGORY_NAMES[ca];
   const { main = [], kick = [] } = ORDER[ca];
@@ -129,14 +131,14 @@ export function compareWhy(sa, sb) {
     if (ra === rb) continue;
     const [x, y] = ra > rb ? [ra, rb] : [rb, ra];
     const same = j ? `${main.slice(0, j).map((m) => `${m[1]}一样（都是 ${RANK_LABEL[digit(sa, m[0])]}）`).join('，')}，` : '';
-    return `两手都是${name}，${same}比${what}：左边 ${RANK_LABEL[ra]}，右边 ${RANK_LABEL[rb]}，${RANK_LABEL[x]} 比 ${RANK_LABEL[y]} 大，所以${side}大。` + (wheel ? WHEEL_NOTE : '');
+    return `${both}都是${name}，${same}比${what}：${A} ${RANK_LABEL[ra]}，${B} ${RANK_LABEL[rb]}，${RANK_LABEL[x]} 比 ${RANK_LABEL[y]} 大，所以${side}${V}。` + (wheel ? WHEEL_NOTE : '');
   }
   const la = kick.map((p) => RANK_LABEL[digit(sa, p)]), lb = kick.map((p) => RANK_LABEL[digit(sb, p)]);
   const i = kick.findIndex((p) => digit(sa, p) !== digit(sb, p));
   const [x, y] = sa > sb ? [la[i], lb[i]] : [lb[i], la[i]];
-  const head = main.length ? `两手都是${da}，就比剩下的 ${kick.length} 张（踢脚）` : `两手都是${name}，就从大到小一张张比`;
+  const head = main.length ? `${both}都是${da}，就比剩下的 ${kick.length} 张（踢脚）` : `${both}都是${name}，就从大到小一张张比`;
   const step = kick.length === 1 ? `${x} 比 ${y} 大` : i ? `前 ${i} 张一样，第 ${i + 1} 张 ${x} 比 ${y} 大` : `最大的一张 ${x} 比 ${y} 大`;
-  return `${head}：左边 ${la.join('、')}，右边 ${lb.join('、')}。${step}，所以${side}大。`;
+  return `${head}：${A} ${la.join('、')}，${B} ${lb.join('、')}。${step}，所以${side}${V}。`;
 }
 
 // 找出组成最大牌型的 5 张牌（只在摊牌显示时用，不追求速度）

@@ -4,7 +4,7 @@ import { rankOf, suitOf, SUITS, SUIT_SYMBOL, RANK_LABEL } from '../engine/cards.
 import { decide, STYLES, actionLabel } from '../ai/strategy.js';
 import { prepare, grade as gradeStep, handVerdict } from '../ai/review.js';
 import { brainDecide, llmGreeting, brainExplain, getSample, getServerBrains, ERROR_TEXT, isFatal } from '../ai/llm.js';
-import { logLines } from '../ai/describe.js';
+import { logLines, showdownNotes } from '../ai/describe.js';
 import { avatar } from './avatars.js';
 import { LESSONS, renderLesson, SCRIPT } from './tutorial.js';
 import { renderReview, badge, flatSteps, tryAgain } from './review-view.js';
@@ -417,7 +417,7 @@ function renderTable() {
     const [x, y] = L.seat[slot];
     const me = i === 0;
     const turn = !done && g.toAct === i && !g.roundOver;
-    const cls = ['seat', me && 'me', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
+    const cls = ['seat', me && 'me', x >= 35 && x <= 65 && 'mid', turn && 'turn', p.folded && 'folded', p.out && 'out', won[i] && 'winner'].filter(Boolean).join(' ');
     let cards = '';
     if (!p.out && p.hole.length) {
       const visible = me || (done && p.shown);
@@ -462,8 +462,10 @@ function renderTable() {
   $('pot').textContent = done ? '' : `底池 ${fmt(E.totalPot(g))}${pot !== E.totalPot(g) && pot > 0 ? `（已收 ${fmt(pot)}）` : ''}`;
   let msg = '';
   if (done && g.results) {
-    msg = Object.entries(g.results.won)
-      .map(([s, amt]) => `${nameOf(+s)} 赢得 ${fmt(amt)}${g.results.showdown && g.players[s].handName ? ' · ' + g.players[s].handName : ''}`)
+    const wins = Object.entries(g.results.won);
+    // 不止一个人赢钱（平分或边池）时不重复牌型名：座位下面和操作区都写了，桌上写全会盖住别人的牌
+    msg = wins
+      .map(([s, amt]) => `${nameOf(+s)} 赢得 ${fmt(amt)}${wins.length === 1 && g.results.showdown && g.players[s].handName ? ' · ' + g.players[s].handName : ''}`)
       .join('；');
     if (g.results.pots.length > 1) msg += `（含 ${g.results.pots.length - 1} 个边池）`;
     if (!g.results.showdown) msg += '，其他人都弃牌了';
@@ -481,7 +483,8 @@ function renderActions() {
   }
   if (S.over) {
     const sec = g.players.filter((p) => p.secret);
-    el.innerHTML = `<div class="note">${S.over === 'win' ? '你赢下了整张桌子的筹码！' : '你的筹码输光了。'}${sec.length ? `<br><span class="muted">对手类型：${sec.map((p) => `${esc(p.name)} = ${STYLES[p.style].name}`).join('，')}</span>` : ''}</div>
+    const why = showdownNotes(g, nameOf, 0);
+    el.innerHTML = `<div class="note">${S.over === 'win' ? '你赢下了整张桌子的筹码！' : '你的筹码输光了。'}${why.length ? `<span class="why">${why.map(esc).join('<br>')}</span>` : ''}${sec.length ? `<br><span class="muted">对手类型：${sec.map((p) => `${esc(p.name)} = ${STYLES[p.style].name}`).join('，')}</span>` : ''}</div>
       ${S.history.length ? '<button class="btn primary" data-rvopen="all">整局复盘</button>' : ''}<button class="btn ${S.history.length ? 'ghost' : 'primary'}" id="a-again">${sec.length ? '同样设置再来一局（重新随机）' : '同样的对手再来一局'}</button><button class="btn ghost" id="a-setup">换对手</button>`;
     return;
   }
@@ -492,7 +495,8 @@ function renderActions() {
     }
     const delta = g.results?.won?.[0] || 0;
     const mine = S.history[S.history.length - 1]?.handNo === g.handNo;
-    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}${mine ? '看看你每一步打得怎么样，也看看机器人是怎么想的。' : '看看右边的牌局记录，复盘一下机器人的想法。'}</div>
+    const why = showdownNotes(g, nameOf, 0);
+    el.innerHTML = `<div class="note">${delta ? `你赢了 ${fmt(delta)}。` : '这手结束了。'}${mine ? '看看你每一步打得怎么样，也看看机器人是怎么想的。' : '看看右边的牌局记录，复盘一下机器人的想法。'}${why.length ? `<span class="why">${why.map(esc).join('<br>')}</span>` : ''}</div>
       <button class="btn primary" id="a-next">下一手（N）</button>${mine ? '<button class="btn ghost" data-rvopen="hand">复盘这手</button>' : ''}`;
     return;
   }

@@ -28,7 +28,7 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .play{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:18px;align-items:start}
 @media(max-width:980px){.play{grid-template-columns:minmax(0,1fr)}}
 
-.table{position:relative;aspect-ratio:16/10;margin:44px 0 4px}
+.table{position:relative;aspect-ratio:16/10;margin:44px 0 24px}
 .felt{position:absolute;inset:9% 7%;border-radius:999px;background:radial-gradient(ellipse at 50% 38%,var(--felt) 0%,var(--felt2) 78%);box-shadow:0 0 0 14px var(--rail),0 0 0 16px var(--rail2),0 24px 48px #0009,inset 0 8px 30px #0006}
 .felt::after{content:"";position:absolute;inset:7%;border-radius:999px;border:2px solid #ffffff14}
 .center{position:absolute;left:50%;top:50%;transform:translate(-50%,-56%);display:flex;flex-direction:column;align-items:center;gap:8px;width:72%}
@@ -52,6 +52,10 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .tag{font-size:13px;color:var(--muted);background:#00000059;padding:0 8px;border-radius:10px;white-space:nowrap}
 .status{font-size:13px;font-weight:700;min-height:18px;max-width:100%;text-align:center;line-height:1.3;overflow-wrap:anywhere}
 .status .hn{display:block;font-weight:500}
+/* 正上方、正下方的座位左右空间够：状态保持一行，免得往下压到操作区 */
+.seat.mid .status{max-width:none;white-space:nowrap}
+.seat.mid .status .hn{display:inline}
+.seat.mid .status .hn::before{content:'·'}
 .status.win{color:var(--good)}
 .seat-bet{display:flex;align-items:center;gap:4px;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
 .seat-bet .chip{width:14px;height:14px;border-width:2px}
@@ -83,6 +87,7 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 /* 操作区 */
 .actions{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;min-height:72px}
 .actions .note{flex:1 1 200px;color:var(--muted)}
+.actions .note .why{display:block;margin-top:4px;color:var(--ivory)}
 .btn{min-height:48px;padding:0 20px;border-radius:12px;border:0;font-weight:700;font-size:17px;background:#3a2a30;color:var(--ivory)}
 .btn:disabled{opacity:.4;cursor:not-allowed}
 .btn.fold{background:#4a2a30}
@@ -117,6 +122,7 @@ main{max-width:1320px;margin:0 auto;padding:16px max(16px,2vw) 32px}
 .log{max-height:340px;overflow:auto;font-size:14px;display:grid;gap:2px;margin:0;padding:0;list-style:none}
 .log li.street{color:var(--accent);margin-top:4px}
 .log li.win{color:var(--good);font-weight:700}
+.log li.why{color:var(--ivory);font-size:13px}
 details.notes{margin-top:10px;font-size:14px}
 details.notes summary{cursor:pointer;min-height:36px;color:var(--accent)}
 details.notes .n{border-top:1px solid var(--line);padding:6px 0}
