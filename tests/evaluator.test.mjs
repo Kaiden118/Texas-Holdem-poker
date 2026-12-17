@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, categoryOf, describeScore, bestFive } from '../js/engine/evaluator.js';
+import { evaluate, categoryOf, describeScore, bestFive, compareWhy } from '../js/engine/evaluator.js';
 import { parseCards, rankOf, suitOf, mulberry32, shuffle, fullDeck } from '../js/engine/cards.js';
 
 const ev = (s) => evaluate(parseCards(s));
@@ -107,3 +107,29 @@ test('与朴素实现逐手对照 30000 对随机 7 张牌', () => {
   assert.ok(Math.abs(catCount[2] / 30000 - 0.235) < 0.015, '两对频率 ' + catCount[2] / 30000);
   assert.ok(Math.abs(catCount[0] / 30000 - 0.174) < 0.015, '高牌频率 ' + catCount[0] / 30000);
 });
+
+test('教程小测验的解析：说清楚为什么谁大', () => {
+  const why = (a, b) => compareWhy(ev(a), ev(b));
+  // 同一对 A，比踢脚（用户反馈：原来只写“一对 A / 一对 A”，看不出为什么不是一样大）
+  assert.equal(why('As Ad Qc 8h 3s', 'Ac Ah Jd 9s 8c'), '两手都是「一对 A」，就比剩下的 3 张（踢脚）：左边 Q、8、3，右边 J、9、8。最大的一张 Q 比 J 大，所以左边大。');
+  assert.match(why('As Ad Qc 8h 3s', 'Ac Ah Qd 8s 2c'), /前 2 张一样，第 3 张 3 比 2 大，所以左边大/);
+  assert.match(why('Ks Kh 7d 4c 2s', '9c 9d 5h 5s 3d'), /两对比一对大，所以右边大/);
+  assert.match(why('Ac 2d 3h 4s 5c', '2c 3d 4h 5s 6d'), /6 比 5 大，所以右边大。A-2-3-4-5 里 A 当 1 用/);
+  assert.match(why('Qc Qd Qh 4s 4d', 'Qc Qd Qh 5s 5d'), /三条一样（都是 Q），比对子：左边 4，右边 5/);
+  assert.match(why('Ks Qd Jc Th 9s', 'Kh Qc Jd Ts 9d'), /平分/);
+  // 随机 5 张对 5 张：解析里说的赢家必须和评估器一致，且不能出现 undefined
+  const rng = mulberry32(7);
+  for (let t = 0; t < 4000; t++) {
+    const d = shuffle(fullDeck(), rng);
+    const sa = evaluate(d.slice(0, 5));
+    // 一半的局：右手 = 左手前 4 张换个花色（点数不变）+ 第 6 张牌，多数同牌型，覆盖比踢脚和平分的分支
+    const recolor = (c) => (c & ~3) | ((c + 1) & 3);
+    const sb = evaluate(t % 2 ? d.slice(5, 10) : [...d.slice(0, 4).map(recolor), d[5]]);
+    const w = compareWhy(sa, sb);
+    assert.ok(!/undefined|NaN/.test(w), w);
+    if (sa > sb) assert.match(w, /所以左边大。/);
+    else if (sb > sa) assert.match(w, /所以右边大。/);
+    else assert.match(w, /平分/);
+  }
+});
+

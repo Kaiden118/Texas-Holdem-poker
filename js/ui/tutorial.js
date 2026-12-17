@@ -1,6 +1,6 @@
 // 新手教程：5 课。答案都由引擎/评估器/开池表实时算出，保证和机器人用的是同一套规则。
 import { parseCards, parseCard, RANKS } from '../engine/cards.js';
-import { evaluate, describeScore } from '../engine/evaluator.js';
+import { evaluate, compareWhy } from '../engine/evaluator.js';
 import { CHART_W, KEYS, KEY_INDEX, rangePercent, parseRange, POS_NAMES } from '../ai/ranges.js';
 import { equityVsRanges } from '../ai/equity.js';
 
@@ -110,10 +110,10 @@ function lesson1(el, api) {
     const truth = sa > sb ? 'a' : sb > sa ? 'b' : 't';
     const ok = b.dataset.ans === truth;
     if (!(i in answered)) answered[i] = ok;
-    const why = truth === 't' ? `两手都是「${describeScore(sa)}」，5 张点数完全一样，平分。` : `左边是「${describeScore(sa)}」，右边是「${describeScore(sb)}」。`;
+    const why = compareWhy(sa, sb);
     const fb = q.querySelector('.fb');
     fb.className = 'fb ' + (ok ? 'ok' : 'no');
-    fb.textContent = (ok ? '✓ 答对了。' : '✗ 不对。') + why;
+    fb.textContent = (ok ? '✓ 答对了。' : `✗ 不对，答案是「${{ a: '左边大', b: '右边大', t: '一样大' }[truth]}」。`) + why;
     const n = Object.keys(answered).length;
     const right = Object.values(answered).filter(Boolean).length;
     el.querySelector('#q-score').textContent = `已答 ${n}/6，第一次就答对 ${right} 题。` + (n === 6 ? (right >= 5 ? '牌型掌握得不错，去上第 2 课吧。' : '可以再看看上面的牌型表。') : '');

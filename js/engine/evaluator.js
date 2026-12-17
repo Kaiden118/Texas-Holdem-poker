@@ -96,6 +96,49 @@ export function describeScore(score) {
   }
 }
 
+// 每种牌型按什么顺序比：main 是组成牌型的部分（对子、三条……），kick 是踢脚的位置
+const ORDER = [
+  { kick: [4, 3, 2, 1, 0] }, // 高牌
+  { main: [[4, '对子']], kick: [3, 2, 1] },
+  { main: [[4, '大的那对'], [3, '小的那对']], kick: [2] },
+  { main: [[4, '三条']], kick: [3, 2] },
+  { main: [[4, '顺子最大的那张']] },
+  { kick: [4, 3, 2, 1, 0] }, // 同花
+  { main: [[4, '三条'], [3, '对子']] },
+  { main: [[4, '四条']], kick: [3] },
+  { main: [[4, '最大的那张']] },
+];
+const WHEEL_NOTE = 'A-2-3-4-5 里 A 当 1 用，是最小的顺子。';
+
+// 两手牌（分数 sa、sb）谁大、为什么，给新手看的一句话解释
+export function compareWhy(sa, sb) {
+  const ca = categoryOf(sa), cb = categoryOf(sb);
+  const da = `「${describeScore(sa)}」`, db = `「${describeScore(sb)}」`;
+  const wheel = ca === 4 || ca === 8 ? [sa, sb].some((s) => digit(s, 4) === 3) : false;
+  if (sa === sb) return `两手都是${da}，5 张的点数完全一样，花色不分大小，平分。`;
+  const side = sa > sb ? '左边' : '右边';
+  if (ca !== cb) {
+    const [hi, lo] = ca > cb ? [ca, cb] : [cb, ca];
+    return `左边是${da}，右边是${db}。${CATEGORY_NAMES[hi]}比${CATEGORY_NAMES[lo]}大，所以${side}大。`;
+  }
+  const name = CATEGORY_NAMES[ca];
+  const { main = [], kick = [] } = ORDER[ca];
+  for (let j = 0; j < main.length; j++) {
+    const [pos, what] = main[j];
+    const ra = digit(sa, pos), rb = digit(sb, pos);
+    if (ra === rb) continue;
+    const [x, y] = ra > rb ? [ra, rb] : [rb, ra];
+    const same = j ? `${main.slice(0, j).map((m) => `${m[1]}一样（都是 ${RANK_LABEL[digit(sa, m[0])]}）`).join('，')}，` : '';
+    return `两手都是${name}，${same}比${what}：左边 ${RANK_LABEL[ra]}，右边 ${RANK_LABEL[rb]}，${RANK_LABEL[x]} 比 ${RANK_LABEL[y]} 大，所以${side}大。` + (wheel ? WHEEL_NOTE : '');
+  }
+  const la = kick.map((p) => RANK_LABEL[digit(sa, p)]), lb = kick.map((p) => RANK_LABEL[digit(sb, p)]);
+  const i = kick.findIndex((p) => digit(sa, p) !== digit(sb, p));
+  const [x, y] = sa > sb ? [la[i], lb[i]] : [lb[i], la[i]];
+  const head = main.length ? `两手都是${da}，就比剩下的 ${kick.length} 张（踢脚）` : `两手都是${name}，就从大到小一张张比`;
+  const step = kick.length === 1 ? `${x} 比 ${y} 大` : i ? `前 ${i} 张一样，第 ${i + 1} 张 ${x} 比 ${y} 大` : `最大的一张 ${x} 比 ${y} 大`;
+  return `${head}：左边 ${la.join('、')}，右边 ${lb.join('、')}。${step}，所以${side}大。`;
+}
+
 // 找出组成最大牌型的 5 张牌（只在摊牌显示时用，不追求速度）
 export function bestFive(cards) {
   const target = evaluate(cards);
